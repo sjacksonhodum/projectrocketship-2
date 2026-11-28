@@ -20,3 +20,4 @@ please edit this and add accordingly
 - modularity for OSD (digital and analog) that can both be edited on web interface
 - Developer docs to adapt firmware to other flight controllers.
 - Maybe produce a kit with all components together to produce and ship when finalized (isaac if you are reading this please let me know what you think)
+- https://awesomepost.app
