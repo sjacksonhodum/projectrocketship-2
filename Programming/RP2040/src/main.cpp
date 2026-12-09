@@ -1062,7 +1062,7 @@ void updateBuzzer(uint32_t now) {
 // ============================================================== recording (camera + log)
 bool dvrPulse = false;
 uint32_t dvrPulseEndMs = 0, dvrNextOkMs = 0;
-uint32_t manualRecordAtMs = 0, recordingStartMs = 0, landedAtMs = 0;
+uint32_t manualRecordAtMs = 0, manualSessionMs = 0, landedAtMs = 0;
 
 void dvrPress(uint32_t now) {
   if (dvrPulse || static_cast<int32_t>(now - dvrNextOkMs) < 0) return;
@@ -1092,7 +1092,6 @@ void startLogging(uint32_t now) {
   manualRecordAtMs = 0;
   if (s.recording || !s.flashOK || s.logFull) return;
   s.recording = true;
-  recordingStartMs = now;
   beep(BEEP_REC_ON);
 }
 
@@ -1105,6 +1104,7 @@ void stopLogging(uint32_t now) {
 }
 
 void stopEverything(uint32_t now) {
+  manualSessionMs = 0;
   stopLogging(now);
   dvrWanted = false;
   if (s.fiveV) fiveVOffAtMs = now + FIVE_V_OFF_AFTER_STOP_MS;
@@ -1118,7 +1118,9 @@ void updateRecording(uint32_t now) {
     stopEverything(now);
     sendAlert(T::ALERT_RECORDING_AUTO_STOPPED, T::ALERT_INFO, "landed - recording stopped");
   }
-  if (!flight.inFlight() && s.recording && ph != T::PHASE_LANDED && now - recordingStartMs >= MAX_MANUAL_RECORD_MS) {
+  // Manual RECORD on the ground: camera + log + 5V all time out, even if the
+  // log never started (no chip / full) and only the camera is running.
+  if (manualSessionMs && !flight.armedOrFlying() && ph != T::PHASE_LANDED && now - manualSessionMs >= MAX_MANUAL_RECORD_MS) {
     stopEverything(now);
     sendAlert(T::ALERT_RECORDING_AUTO_STOPPED, T::ALERT_WARNING, "max manual recording time");
   }
@@ -1145,6 +1147,7 @@ void onFlightEvent(const T::EventData& e, uint32_t now) {
       }
       break;
     case T::PHASE_BOOST:
+      manualSessionMs = 0;  // a real flight: landing decides when to stop
       startLogging(now);
       dvrWanted = true;
       fiveVOffAtMs = 0;
@@ -1212,6 +1215,7 @@ T::AckResult handleCommand(uint8_t cmd, uint32_t now) {
       if (!s.fiveV) setFiveV(true, now);
       dvrWanted = true;
       fiveVOffAtMs = 0;
+      manualSessionMs = now;
       manualRecordAtMs = now + MANUAL_RECORD_DELAY_MS;
       return s.flashOK ? T::ACK_APPLIED : T::ACK_REFUSED;
     case T::CMD_STOP_RECORDING:
@@ -1474,9 +1478,9 @@ void setup() {
     if (resumePhase == T::PHASE_LANDED) landedAtMs = now;
     if ((resumeFlags & PF_RECORDING) && s.flashOK) {
       s.recording = true;
-      recordingStartMs = now;
     }
     dvrWanted = resumeFlags & PF_DVR;
+    if (resumePhase == T::PHASE_IDLE && (s.recording || dvrWanted)) manualSessionMs = now;  // keep the timeout
     dvrRecording = false;   // the camera lost power during the reset; press record again once it boots
     logf("# WARM RESTART into phase %u", resumePhase);
   } else {
