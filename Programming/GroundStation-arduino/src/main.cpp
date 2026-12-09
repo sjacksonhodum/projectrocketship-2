@@ -169,8 +169,9 @@ int hexNibble(char c) {
 
 uint8_t pendingTx[RH_RF95_MAX_MESSAGE_LEN];
 uint8_t pendingLen = 0;
-uint32_t pendingSinceMs = 0;
+uint32_t pendingSinceMs = 0, pendingSendAtMs = 0;
 constexpr uint32_t PENDING_MAX_WAIT_MS = 1200;  // rocket silent: send anyway
+constexpr uint32_t REPLY_DELAY_MS = 30;         // give the rocket time to switch to receive
 
 void handleSerialLine(const char* line) {
   if (strcmp(line, "PING") == 0) {
@@ -213,12 +214,14 @@ void handleSerialLine(const char* line) {
   memcpy(pendingTx, payload, payloadLen);
   pendingLen = payloadLen;
   pendingSinceMs = millis();
+  pendingSendAtMs = 0;
 }
 
 void sendPending() {
   if (!pendingLen) return;
   uint8_t len = pendingLen;
   pendingLen = 0;
+  pendingSendAtMs = 0;
   if (!rf95.send(pendingTx, len)) {
     Serial.println("# TX FAILED: rf95.send() returned false (radio busy/stuck?)");
     return;
@@ -261,8 +264,8 @@ void updateDisplay(uint32_t now) {
   if (!displayOK) {
     return;
   }
-  if (now - lastPageSwitchMs < PAGE_INTERVAL_MS) {
-    return;
+  if (now - lastPageSwitchMs < PAGE_INTERVAL_MS || pendingSendAtMs) {
+    return;  // a ~25 ms redraw must not delay a command reply
   }
   lastPageSwitchMs = now;
   pageIndex = (pageIndex + 1) % 2;
@@ -373,7 +376,8 @@ void loop() {
     uint8_t buffer[RH_RF95_MAX_MESSAGE_LEN];
     uint8_t length = sizeof(buffer);
     if (rf95.recv(buffer, &length)) {
-      if (pendingLen && Telemetry::validPacket(buffer, length)) sendPending();  // rocket is listening now
+      // The rocket listens right after it transmits: reply in that window.
+      if (pendingLen && Telemetry::validPacket(buffer, length)) pendingSendAtMs = millis() + REPLY_DELAY_MS;
       if (handlePacket(buffer, length)) {
         triggerPixelEvent();
         rateWindowCount++;
@@ -382,7 +386,10 @@ void loop() {
   }
 
   uint32_t now = millis();
-  if (radioOK && pendingLen && now - pendingSinceMs >= PENDING_MAX_WAIT_MS) sendPending();
+  if (radioOK && pendingLen && ((pendingSendAtMs && static_cast<int32_t>(now - pendingSendAtMs) >= 0) ||
+                                 now - pendingSinceMs >= PENDING_MAX_WAIT_MS)) {
+    sendPending();
+  }
 
   if (now - rateWindowStartMs >= 1000) {
     state.packetRate = static_cast<uint16_t>(rateWindowCount);

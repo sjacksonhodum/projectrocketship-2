@@ -1830,6 +1830,13 @@ void loop() {
 
   // Sleep out the rest of the tick (delay() = sleep_ms(): the core idles in WFE).
   uint32_t tick = flight.armedOrFlying() ? TICK_ACTIVE_MS : TICK_IDLE_MS;
-  uint32_t spent = millis() - tickStart;
-  if (spent < tick) delay(tick - spent);
+  // Sleep in 2 ms steps so the radio is back in receive within ~2 ms of a
+  // transmission ending: the ground station sends commands ~30 ms after our
+  // packets end, and RadioHead leaves the radio idle after TX.
+  for (;;) {
+    if (s.loraOK && rf95.mode() == RHGenericDriver::RHModeIdle) rf95.setModeRx();
+    uint32_t spent = millis() - tickStart;
+    if (spent >= tick) break;
+    delay(tick - spent < 2 ? tick - spent : 2);
+  }
 }
