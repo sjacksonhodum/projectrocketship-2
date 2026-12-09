@@ -139,6 +139,12 @@ struct State {
 
 bool rawStream = false;          // RAWON: echo every packet over USB as hex
 
+// Breadcrumb: the last notable action, kept in EEPROM so it survives a power
+// loss. Printed after every reset to show what the rocket was doing when it died.
+enum Crumb : uint8_t { CR_BOOT = 1, CR_5V_ON, CR_5V_OFF, CR_ARM, CR_DISARM, CR_CAM_PRESS,
+                       CR_REC_START, CR_REC_STOP, CR_PHASE = 0x10 };
+void crumb(uint8_t ev);
+
 // ============================================================== safe USB output
 // Serial.write() can block up to 1 s when a host has the port open but isn't
 // reading. Everything goes through here and is dropped instead of blocking.
@@ -146,6 +152,24 @@ bool usbWrite(const char* buf, size_t n) {
   if (!Serial || Serial.availableForWrite() < static_cast<int>(n)) return false;
   Serial.write(reinterpret_cast<const uint8_t*>(buf), n);
   return true;
+}
+
+// RAM copy of recent console lines, time-stamped. Replayed when a USB host
+// connects (and on LOG), so boot messages printed before the laptop reopened
+// the port aren't lost.
+constexpr size_t CONSOLE_LOG_SIZE = 4096;
+char consoleLog[CONSOLE_LOG_SIZE];
+size_t consoleHead = 0;
+bool consoleWrapped = false;
+
+void consoleKeep(const char* line, size_t n) {
+  char stamp[16];
+  uint32_t ms = millis();
+  int k = snprintf(stamp, sizeof stamp, "%lu.%03lu ", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000));
+  for (int i = 0; i < k + static_cast<int>(n); i++) {
+    consoleLog[consoleHead++] = i < k ? stamp[i] : line[i - k];
+    if (consoleHead == CONSOLE_LOG_SIZE) { consoleHead = 0; consoleWrapped = true; }
+  }
 }
 
 void logf(const char* fmt, ...) {
@@ -158,6 +182,31 @@ void logf(const char* fmt, ...) {
   if (n > static_cast<int>(sizeof(buf)) - 2) n = sizeof(buf) - 2;
   buf[n++] = '\n';
   usbWrite(buf, n);
+  if (n > 2 && buf[0] == '#' && buf[1] == ' ') consoleKeep(buf + 2, n - 2);
+}
+
+// Prints the kept lines as "# [t s] message". Waits for USB room (max 300 ms).
+void replayConsoleLog() {
+  usbWrite("# ---- console since boot (seconds) ----\n", 41);
+  size_t start = consoleWrapped ? consoleHead : 0;
+  size_t len = consoleWrapped ? CONSOLE_LOG_SIZE : consoleHead;
+  char line[176];
+  size_t p = 2;
+  line[0] = '#'; line[1] = ' ';
+  uint32_t t0 = millis();
+  bool skipPartial = consoleWrapped;  // the oldest line may be cut off
+  for (size_t i = 0; i < len; i++) {
+    char c = consoleLog[(start + i) % CONSOLE_LOG_SIZE];
+    if (skipPartial) { if (c == '\n') skipPartial = false; continue; }
+    if (p < sizeof(line) - 1) line[p++] = c;
+    if (c != '\n') continue;
+    while (!usbWrite(line, p)) {
+      if (!Serial || millis() - t0 > 300) return;
+      rp2040.wdt_reset();
+    }
+    p = 2;
+  }
+  usbWrite("# ---- end ----\n", 16);
 }
 
 // Hex line, e.g. "A5 5A 02 01 ...". wait=true is for DUMP: waits (feeding the
@@ -742,6 +791,7 @@ void setFiveV(bool on, uint32_t now) {
     return;
   }
   s.fiveV = on;
+  crumb(on ? CR_5V_ON : CR_5V_OFF);
   digitalWrite(PIN_5V_EN, on ? HIGH : LOW);
   fiveVOffAtMs = 0;
   if (on) {
@@ -943,6 +993,31 @@ bool loadFlightState(uint8_t& phase, uint8_t& flags, float& groundPa) {
   flags = r[3];
   memcpy(&groundPa, r + 4, 4);
   return true;
+}
+
+constexpr uint32_t CRUMB_ADDR = STATE_ADDR + 10;  // 6 bytes, up to the end of the chip
+
+void crumb(uint8_t ev) {
+  if (!s.flashOK) return;
+  uint32_t ds = millis() / 100;
+  uint8_t r[6] = {0xB5, ev, static_cast<uint8_t>(ds >> 16), static_cast<uint8_t>(ds >> 8), static_cast<uint8_t>(ds), 0};
+  r[5] = r[0] ^ r[1] ^ r[2] ^ r[3] ^ r[4];
+  eeWrite(CRUMB_ADDR, r, sizeof r);
+}
+
+void reportLastCrumb() {
+  static const char* names[] = {"?", "boot", "5V on", "5V off", "arm", "disarm", "camera button", "record start", "record stop"};
+  static const char* phases[] = {"IDLE", "ARMED", "BOOST", "COAST", "DESCENT", "CHUTE", "LANDED"};
+  uint8_t r[6];
+  if (!s.flashOK || !eeRead(CRUMB_ADDR, r, sizeof r) || r[0] != 0xB5 || (r[0] ^ r[1] ^ r[2] ^ r[3] ^ r[4]) != r[5]) {
+    logf("# Last action before reset: unknown");
+    return;
+  }
+  uint32_t ds = (static_cast<uint32_t>(r[2]) << 16) | (r[3] << 8) | r[4];
+  char what[24];
+  if (r[1] >= CR_PHASE && r[1] < CR_PHASE + 7) snprintf(what, sizeof what, "phase %s", phases[r[1] - CR_PHASE]);
+  else snprintf(what, sizeof what, "%s", r[1] <= CR_REC_STOP ? names[r[1]] : "?");
+  logf("# Last action before reset: %s at %lu.%lu s uptime", what, (unsigned long)(ds / 10), (unsigned long)(ds % 10));
 }
 
 // DUMP: print every logged packet as a hex line. Understands v1 logs too
@@ -1184,6 +1259,7 @@ void dvrPress(uint32_t now) {
   digitalWrite(PIN_DVR, LOW);
   pinMode(PIN_DVR, OUTPUT);  // pull the camera's button pad to ground
   dvrPulse = true;
+  crumb(CR_CAM_PRESS);
   dvrPulseEndMs = now + DVR_PRESS_MS;
   dvrNextOkMs = now + DVR_MIN_GAP_MS;
   dvrRecording = !dvrRecording;
@@ -1207,6 +1283,7 @@ void startLogging(uint32_t now) {
   manualRecordAtMs = 0;
   if (s.recording || !s.flashOK || s.logFull) return;
   s.recording = true;
+  crumb(CR_REC_START);
   beep(BEEP_REC_ON);
 }
 
@@ -1214,6 +1291,7 @@ void stopLogging(uint32_t now) {
   manualRecordAtMs = 0;
   if (!s.recording) return;
   s.recording = false;
+  crumb(CR_REC_STOP);
   flushHeader(now);
   beep(BEEP_REC_OFF);
 }
@@ -1251,6 +1329,7 @@ void updateRecording(uint32_t now) {
 
 // ============================================================== flight events
 void onFlightEvent(const T::EventData& e, uint32_t now) {
+  crumb(CR_PHASE + (e.phase < 7 ? e.phase : 0));
   static const char* names[] = {"IDLE", "ARMED", "BOOST", "COAST", "DESCENT", "CHUTE", "LANDED"};
   switch (e.phase) {
     case T::PHASE_ARMED:
@@ -1297,6 +1376,7 @@ T::AckResult cmdArm(uint32_t now) {
   s.groundPa = 0;  // zero altitude at the pad
   flight.resetBaro();
   flight.arm(now);
+  crumb(CR_ARM);
   if (DVR_START_ON_ARM) dvrWanted = true;
   fiveVOffAtMs = 0;
   return T::ACK_APPLIED;
@@ -1306,6 +1386,7 @@ T::AckResult cmdDisarm(uint32_t now) {
   if (flight.inFlight()) return T::ACK_LOCKED;
   if (flight.phase() == T::PHASE_IDLE) return T::ACK_IGNORED;
   flight.disarm(now);
+  crumb(CR_DISARM);
   stopLogging(now);
   dvrWanted = false;
   if (s.fiveV) fiveVOffAtMs = now + DVR_BOOT_MS + 2000;  // let the camera finish its file
@@ -1440,6 +1521,7 @@ void handleSerialLine(char* line, uint32_t now) {
   else if (strcmp(line, "DUMP") == 0)   dumpLog();
   else if (strncmp(line, "DUMP ", 5) == 0) dumpLog(strtoul(line + 5, nullptr, 10));  // resume from byte offset
   else if (strcmp(line, "RAWON") == 0)  { rawStream = true; logf("# raw stream ON"); }
+  else if (strcmp(line, "LOG") == 0)    replayConsoleLog();
   else if (strcmp(line, "RAWOFF") == 0) { rawStream = false; logf("# raw stream OFF"); }
   else logf("# Commands: PING STATUS ARM DISARM RECORD STOP DUMP CLEAR CALIBRATE_IMU CALIBRATE_BARO "
             "5VON 5VOFF MUTE UNMUTE DVRTEST RAWON RAWOFF, or TX:<hex>");
@@ -1505,12 +1587,16 @@ void updateBuzzerBackground(uint32_t now) {
 
 // ============================================================== setup
 bool bootWasWatchdog = false, bootWasBrownout = false;
+const char* bootReason = "unknown";
 uint32_t bootCheckpoint = 0;
 
 void setup() {
   RP2040::resetReason_t reason = rp2040.getResetReason();
   bootWasWatchdog = reason == RP2040::WDT_RESET;
-  bootWasBrownout = reason == RP2040::BROWNOUT_RESET;
+  // The RP2040 can't tell a brownout from plugging in: both are a power-on reset.
+  bootReason = reason == RP2040::WDT_RESET ? "WATCHDOG" : reason == RP2040::SOFT_RESET ? "software (upload/reboot)" :
+               reason == RP2040::PWRON_RESET ? "POWER-ON (plug-in or brownout)" :
+               reason == RP2040::RUN_PIN_RESET ? "reset pin" : reason == RP2040::DEBUG_RESET ? "debugger" : "unknown";
 
   bool scratchValid = watchdog_hw->scratch[1] == SCRATCH_MAGIC;
   uint32_t saved = watchdog_hw->scratch[2];
@@ -1563,6 +1649,7 @@ void setup() {
       resumeGroundPa = g;
       resumeFlightMs = 0;  // unknown after a power loss
       fastResume = true;
+      bootWasBrownout = true;  // power was lost mid-flight
       digitalWrite(PIN_5V_EN, (fl & PF_5V) ? HIGH : LOW);
     }
   }
@@ -1604,9 +1691,11 @@ void setup() {
     pixels.show();
   }
 
-  logf("# Fireball FC ready (protocol v%u). Reset: %s%s", T::PROTOCOL_VERSION,
-       bootWasWatchdog ? "WATCHDOG" : bootWasBrownout ? "BROWNOUT" : "normal",
+  logf("# Fireball FC ready (protocol v%u). Reset: %s%s", T::PROTOCOL_VERSION, bootReason,
        fastResume ? " - resumed flight state" : "");
+  if (bootWasWatchdog) logf("# Watchdog fired at checkpoint %lu", (unsigned long)bootCheckpoint);
+  reportLastCrumb();
+  crumb(CR_BOOT);
 
   rp2040.wdt_begin(WATCHDOG_MS);
 }
@@ -1621,6 +1710,17 @@ void loop() {
   uint32_t now = millis();
   uint32_t tickStart = now;
   checkpoint(CP_LOOP);
+
+  // A laptop just opened the USB port: replay the console so boot messages show.
+  static bool hostWas = false;
+  static uint32_t hostAt = 0;
+  bool host = Serial.dtr();
+  if (host && !hostWas) hostAt = now | 1;
+  hostWas = host;
+  if (hostAt && now - hostAt >= 300) {
+    hostAt = 0;
+    if (!flight.inFlight()) replayConsoleLog();
+  }
 
   checkSerialCommands(now);
   checkRadioCommands(now);
@@ -1667,7 +1767,7 @@ void loop() {
       snprintf(msg, sizeof msg, "watchdog reboot, cp=%lu", (unsigned long)bootCheckpoint);
       sendAlert(T::ALERT_WATCHDOG_REBOOT, T::ALERT_CRITICAL, msg);
     }
-    if (bootWasBrownout) sendAlert(T::ALERT_BROWNOUT_REBOOT, T::ALERT_CRITICAL, "brownout reset (voltage dip)");
+    if (bootWasBrownout) sendAlert(T::ALERT_BROWNOUT_REBOOT, T::ALERT_CRITICAL, "power lost in flight - resumed");
     if (s.fiveV && (!s.imuOK || !s.baroOK)) {
       snprintf(msg, sizeof msg, "sensor fault: imu=%d baro=%d", s.imuOK, s.baroOK);
       sendAlert(T::ALERT_SENSOR_FAULT, T::ALERT_CRITICAL, msg);

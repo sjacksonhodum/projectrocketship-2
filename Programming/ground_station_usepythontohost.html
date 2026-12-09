@@ -181,7 +181,7 @@ td { border-bottom: 1px solid #1a1f25; }
 .ln .s { color: var(--dim); }
 .ln.ok .s { color: var(--ok); } .ln.warn .s, .ln.warn .m { color: var(--warn); } .ln.bad .s, .ln.bad .m { color: #ff8a8d; } .ln.cmd .s { color: var(--act); }
 
-.empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--faint); text-align: center; padding: 20px; pointer-events: none; }
+.empty { white-space: pre-line; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--faint); text-align: center; padding: 20px; pointer-events: none; }
 
 @media (max-width: 1180px), (max-height: 640px) {
   body { overflow: auto; }
@@ -958,10 +958,10 @@ td { border-bottom: 1px solid #1a1f25; }
   // ------------------------------------------------------------ 3D attitude
   const att = (function () {
     const canvas = $("three");
-    if (typeof THREE === "undefined") { $("attEmpty").textContent = "three.js failed to load (vendor/three.min.js)"; return { target() {}, frame() {} }; }
+    if (typeof THREE === "undefined") { $("attEmpty").textContent = "three.js failed to load (vendor/three.min.js)"; return { ok: false, target() {}, frame() {} }; }
     let renderer;
     try { renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true }); }
-    catch (e) { $("attEmpty").textContent = "3D view unavailable (WebGL is off in this browser)"; return { target() {}, frame() {} }; }
+    catch (e) { $("attEmpty").textContent = "3D view unavailable (WebGL is off in this browser)"; return { ok: false, target() {}, frame() {} }; }
     const scene = new THREE.Scene();
     const cam = new THREE.PerspectiveCamera(38, 1, 0.1, 100);
     scene.add(new THREE.HemisphereLight(0xdfe8f2, 0x20242a, 0.85));
@@ -1031,9 +1031,10 @@ td { border-bottom: 1px solid #1a1f25; }
     setOpacity(0.3);
 
     return {
+      ok: true,
       target(o) {
         goal.set(o.qx, o.qy, o.qz, o.qw).normalize();
-        if (!haveData) { cur.copy(goal); haveData = true; setOpacity(1); $("attEmpty").hidden = true; }
+        if (!haveData) { cur.copy(goal); haveData = true; setOpacity(1); }
         dirty = true;
       },
       frame() {
@@ -1057,6 +1058,16 @@ td { border-bottom: 1px solid #1a1f25; }
   })();
 
   function updateAttText() {
+    // Why there's no attitude: the IMU sits on the 5V rail, which is off in Idle.
+    const f = S.fast, why = !f ? (S.orient ? "" : "No orientation data")
+      : !(f.status & ST.V5) ? "Sensors off: the 5V rail is off.\nPress 5V On or ARM."
+      : !(f.status & ST.IMU) ? "IMU not responding" : S.orient ? "" : "Waiting for orientation…";
+    const em = $("attEmpty");
+    if (att.ok) {  // otherwise it's showing why the 3D view itself is unavailable
+      if (em.textContent !== why) em.textContent = why;
+      em.hidden = !why;
+      $("three").style.opacity = why && S.orient ? 0.25 : 1;
+    }
     const o = S.orient;
     if (!o) { $("attText").innerHTML = ""; return; }
     const e = euler(o);
