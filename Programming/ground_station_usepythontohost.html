@@ -588,9 +588,10 @@ td { border-bottom: 1px solid #1a1f25; }
     S.pending.set(seq, p);
     const attempt = () => {
       if (!S.pending.has(seq)) return;
-      if (p.tries++ >= 3) { S.pending.delete(seq); log("CMD", CMD[cmd] + ": no acknowledgement after 3 tries", "bad"); return; }
+      if (p.tries++ >= 4) { S.pending.delete(seq); log("CMD", CMD[cmd] + ": no acknowledgement after 4 tries", "bad"); return; }
       send("TX:" + hex(buildCommand(seq, cmd, 0)));
-      p.timer = setTimeout(attempt, 1500);
+      // random spacing so retries can't lock in step with the rocket's TX schedule
+      p.timer = setTimeout(attempt, 1300 + Math.random() * 700);
     };
     log("CMD", CMD[cmd], "cmd");
     attempt();

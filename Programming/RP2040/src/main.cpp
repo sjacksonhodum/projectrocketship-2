@@ -1079,7 +1079,17 @@ bool radioReady(uint32_t now) {
   if (inRx && !wasRx) rxEnteredMs = now;
   wasRx = inRx;
   if (mode == RHGenericDriver::RHModeTx) return false;
-  return !inRx || now - rxEnteredMs >= 60;
+  if (!inRx) return true;
+  // Listen after every packet: the ground station sends commands right after
+  // hearing us. Longer on the ground, where commands matter and rates are low.
+  uint32_t listen = flight.inFlight() ? 60 : 120;
+  uint32_t inRxMs = now - rxEnteredMs;
+  if (inRxMs < listen) return false;
+  // Never start transmitting over a packet that is arriving (max 150 ms extra).
+  uint8_t stat = rf95.spiRead(RH_RF95_REG_18_MODEM_STAT);
+  if ((stat & (RH_RF95_MODEM_STATUS_SIGNAL_SYNCHRONIZED | RH_RF95_MODEM_STATUS_HEADER_INFO_VALID)) && inRxMs < listen + 150)
+    return false;
+  return true;
 }
 
 void checkRadioStuck(uint32_t now) {

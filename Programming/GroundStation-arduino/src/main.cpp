@@ -167,6 +167,11 @@ int hexNibble(char c) {
   return -1;
 }
 
+uint8_t pendingTx[RH_RF95_MAX_MESSAGE_LEN];
+uint8_t pendingLen = 0;
+uint32_t pendingSinceMs = 0;
+constexpr uint32_t PENDING_MAX_WAIT_MS = 1200;  // rocket silent: send anyway
+
 void handleSerialLine(const char* line) {
   if (strcmp(line, "PING") == 0) {
     Serial.print("# GS PONG v");
@@ -202,7 +207,19 @@ void handleSerialLine(const char* line) {
     return;
   }
 
-  if (!rf95.send(payload, payloadLen)) {
+  // Radio is half-duplex: a command sent while the rocket is transmitting is
+  // lost. Hold it and send the moment the next rocket packet ends (the rocket
+  // always listens right after transmitting). A newer command replaces it.
+  memcpy(pendingTx, payload, payloadLen);
+  pendingLen = payloadLen;
+  pendingSinceMs = millis();
+}
+
+void sendPending() {
+  if (!pendingLen) return;
+  uint8_t len = pendingLen;
+  pendingLen = 0;
+  if (!rf95.send(pendingTx, len)) {
     Serial.println("# TX FAILED: rf95.send() returned false (radio busy/stuck?)");
     return;
   }
@@ -211,9 +228,12 @@ void handleSerialLine(const char* line) {
     return;
   }
   triggerPixelEvent();
-
   Serial.print("# TX ");
-  Serial.println(hexText);
+  for (uint8_t i = 0; i < len; i++) {
+    if (pendingTx[i] < 16) Serial.print('0');
+    Serial.print(pendingTx[i], HEX);
+  }
+  Serial.println();
 }
 
 void checkSerialCommands() {
@@ -352,13 +372,17 @@ void loop() {
   if (radioOK && rf95.available()) {
     uint8_t buffer[RH_RF95_MAX_MESSAGE_LEN];
     uint8_t length = sizeof(buffer);
-    if (rf95.recv(buffer, &length) && handlePacket(buffer, length)) {
-      triggerPixelEvent();
-      rateWindowCount++;
+    if (rf95.recv(buffer, &length)) {
+      if (pendingLen && Telemetry::validPacket(buffer, length)) sendPending();  // rocket is listening now
+      if (handlePacket(buffer, length)) {
+        triggerPixelEvent();
+        rateWindowCount++;
+      }
     }
   }
 
   uint32_t now = millis();
+  if (radioOK && pendingLen && now - pendingSinceMs >= PENDING_MAX_WAIT_MS) sendPending();
 
   if (now - rateWindowStartMs >= 1000) {
     state.packetRate = static_cast<uint16_t>(rateWindowCount);
