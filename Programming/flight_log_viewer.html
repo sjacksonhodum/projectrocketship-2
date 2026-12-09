@@ -101,6 +101,8 @@ header.top {
 .btn:hover { border-color: var(--accent); color: var(--accent); }
 .btn.primary { background: var(--accent); color: #1a1205; border-color: var(--accent); }
 .btn.primary:hover { filter: brightness(1.08); color: #1a1205; }
+.recbar { display: flex; gap: 8px; align-items: center; margin-top: 12px; font-size: 0.85rem; color: var(--muted); }
+.recbar select { background: var(--surface); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; }
 #fileInput { display: none; }
 .dropzone {
   border: 1px dashed var(--border);
@@ -303,6 +305,7 @@ footer { color: var(--muted); font-size: 0.7rem; padding: 10px 0 30px; text-alig
       <span class="dropzone" id="dropHint">or drag a .txt dump file anywhere on this page</span>
     </div>
     <div class="dropzone" id="serialStatus" hidden></div>
+    <div class="recbar" id="recBar" hidden><label for="recSel">Recording</label><select id="recSel"></select><span id="recNote"></span></div>
     <div class="chips" id="chips" hidden></div>
     <div class="tabs" id="tabs" hidden>
       <button class="tab active" data-tab="overview">Overview</button>
@@ -419,6 +422,10 @@ footer { color: var(--muted); font-size: 0.7rem; padding: 10px 0 30px; text-alig
   const PACKET_LENGTHS = { 1: { 1: 40, 2: 32, 3: 22 }, 2: { 1: 44, 2: 32, 3: 22, 5: 12, 6: 46, 7: 24 } };
   const PHASE_NAMES = ["Idle", "Armed", "Launch", "Burnout", "Apogee", "Chute", "Landed"];
   const EEPROM_DATA_START = 16;
+  // The flash holds every recording back to back until CLEAR. A new recording
+  // starts where the timestamp goes backwards (rocket rebooted) or jumps by more
+  // than this (recorded again later without a reboot).
+  const RECORDING_GAP_MS = 60000;
   const STATUS_BITS = [
     ["Rec", 1 << 0], ["5V", 1 << 1], ["Fix", 1 << 2], ["GPS", 1 << 3],
     ["Baro", 1 << 4], ["IMU", 1 << 5], ["Flash", 1 << 6], ["LoRa", 1 << 7],
@@ -532,7 +539,7 @@ footer { color: var(--muted); font-size: 0.7rem; padding: 10px 0 30px; text-alig
     const lines = text.split(/\r?\n/);
     const fast = [], status = [], orientation = [], events = [];
     const badReasons = {};
-    let bad = 0, blank = 0, bytes = 0;
+    let bad = 0, blank = 0, bytes = 0, seg = 0, lastTs = null;
 
     for (const line of lines) {
       if (!line.trim()) { blank++; continue; }
@@ -545,33 +552,38 @@ footer { color: var(--muted); font-size: 0.7rem; padding: 10px 0 30px; text-alig
         continue;
       }
       bytes += line.replace(/\s+/g, "").length / 2;
+      if (result.data) {
+        const ts = result.data.timestamp;
+        if (lastTs !== null && (ts < lastTs || ts - lastTs > RECORDING_GAP_MS)) seg++;
+        lastTs = ts;
+        result.data.seg = seg;
+      }
       if (result.kind === "fast") fast.push(result.data);
       else if (result.kind === "status") status.push(result.data);
       else if (result.kind === "event") events.push(result.data);
       else if (result.kind === "orientation") orientation.push(result.data);
     }
 
-    fast.sort((a, b) => a.timestamp - b.timestamp);
-    status.sort((a, b) => a.timestamp - b.timestamp);
-    orientation.sort((a, b) => a.timestamp - b.timestamp);
+    const bySegTime = (a, b) => a.seg - b.seg || a.timestamp - b.timestamp;
+    fast.sort(bySegTime);
+    status.sort(bySegTime);
+    orientation.sort(bySegTime);
 
-    const merged = []
-      .concat(fast.map((r) => ({ r, t: r.timestamp })))
-      .concat(status.map((r) => ({ r, t: r.timestamp })))
-      .concat(orientation.map((r) => ({ r, t: r.timestamp })))
-      .sort((a, b) => a.t - b.t);
+    const merged = [].concat(fast, status, orientation).sort(bySegTime).map((r) => ({ r, t: r.timestamp }));
 
-    let offsetMs = null;
+    let offsetMs = null, offsetSeg = -1;
     for (const { r, t } of merged) {
+      if (r.seg !== offsetSeg) { offsetMs = null; offsetSeg = r.seg; }
       if (r.gps_unix_time) offsetMs = r.gps_unix_time * 1000 - t;
       r.utcMs = offsetMs === null ? null : t + offsetMs;
     }
 
     // Events are sent twice over the radio - keep one of each
     const seen = new Set();
-    const uniqueEvents = events.filter((e) => { const k = e.phase + ":" + e.timestamp; if (seen.has(k)) return false; seen.add(k); return true; })
-      .sort((a, b) => a.timestamp - b.timestamp);
-    return { fast, status, orientation, events: uniqueEvents, bad, blank, badReasons, bytes };
+    const uniqueEvents = events.filter((e) => { const k = e.seg + ":" + e.phase + ":" + e.timestamp; if (seen.has(k)) return false; seen.add(k); return true; })
+      .sort(bySegTime);
+    const recordings = merged.length || uniqueEvents.length ? seg + 1 : 0;
+    return { fast, status, orientation, events: uniqueEvents, bad, blank, badReasons, bytes, recordings };
   }
 
   function fmtUTC(ms) {
@@ -749,8 +761,42 @@ footer { color: var(--muted); font-size: 0.7rem; padding: 10px 0 30px; text-alig
     });
   });
 
+  let loaded = null;
+
   function onDumpLoaded(text) {
-    const parsed = parseDump(text);
+    loaded = parseDump(text);
+    const n = loaded.recordings;
+    const sel = document.getElementById("recSel");
+    sel.innerHTML = "";
+    let best = 0, bestAlt = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const f = loaded.fast.filter((r) => r.seg === i);
+      const all = f.concat(loaded.status.filter((r) => r.seg === i), loaded.orientation.filter((r) => r.seg === i));
+      const ts = all.map((r) => r.timestamp);
+      const dur = ts.length ? (Math.max.apply(null, ts) - Math.min.apply(null, ts)) / 1000 : 0;
+      const alt = f.length ? Math.max.apply(null, f.map((r) => r.altitude_ft)) : -Infinity;
+      const flew = loaded.events.some((e) => e.seg === i && e.phase === 2);
+      if (alt >= bestAlt) { bestAlt = alt; best = i; }
+      const o = document.createElement("option");
+      o.value = i;
+      o.textContent = (i + 1) + " of " + n + "  -  " + dur.toFixed(0) + " s" +
+        (isFinite(alt) ? ", max " + alt.toFixed(0) + " ft" : "") + (flew ? ", flight" : "");
+      sel.appendChild(o);
+    }
+    sel.value = best;
+    document.getElementById("recNote").textContent = n > 1 ? "This dump has " + n + " recordings (CLEAR the log to start fresh)." : "";
+    document.getElementById("recBar").hidden = n < 2;
+    showRecording(best);
+  }
+
+  document.getElementById("recSel").addEventListener("change", (e) => showRecording(+e.target.value));
+
+  function showRecording(i) {
+    const keep = (r) => r.seg === i;
+    const parsed = Object.assign({}, loaded, {
+      fast: loaded.fast.filter(keep), status: loaded.status.filter(keep),
+      orientation: loaded.orientation.filter(keep), events: loaded.events.filter(keep),
+    });
     state.fast = parsed.fast;
     state.status = parsed.status;
     state.orientation = parsed.orientation;
