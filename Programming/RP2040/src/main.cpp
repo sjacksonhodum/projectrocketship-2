@@ -571,9 +571,12 @@ bool baroTryBegin(uint8_t addr) {
 enum class BaroStep : uint8_t { IDLE, WAIT_D1, WAIT_D2 };
 BaroStep baroStep = BaroStep::IDLE;
 uint32_t baroStepMs = 0, baroD1 = 0;
-uint8_t baroFails = 0;
-constexpr uint32_t BARO_PERIOD_MS = 40;   // 25 Hz
-constexpr uint32_t BARO_CONVERT_MS = 10;  // OSR 4096 needs 9.04 ms
+uint8_t baroFails = 0, baroSpikes = 0;
+uint32_t baroRetryMs = 0, baroAlertMs = 0;
+constexpr uint32_t BARO_PERIOD_MS = 40;     // 25 Hz
+constexpr uint32_t BARO_CONVERT_MS = 10;    // OSR 4096 needs 9.04 ms
+constexpr uint32_t BARO_RETRY_MS = 500;
+constexpr int32_t  BARO_MAX_JUMP_PA = 1000; // ~85 m in 40 ms: never real, so it's a glitch
 
 void initBaro() {
   checkpoint(CP_SENSOR_INIT);
@@ -602,9 +605,18 @@ int32_t baroCompensate(uint32_t d1, uint32_t d2) {
   return static_cast<int32_t>((((static_cast<int64_t>(d1) * sens) >> 21) - off) >> 15);
 }
 
+void sendAlert(T::AlertCode code, T::AlertSeverity sev, const char* msg);
+
 void baroFailed() {
   baroStep = BaroStep::IDLE;
-  if (++baroFails >= 10) s.baroOK = false;
+  if (++baroFails < 10) return;
+  uint32_t now = millis();
+  s.baroOK = false;
+  baroRetryMs = now;
+  if (!baroAlertMs || now - baroAlertMs >= 10000) {
+    baroAlertMs = now;
+    sendAlert(T::ALERT_SENSOR_FAULT, T::ALERT_CRITICAL, flight.inFlight() ? "baro lost - using IMU" : "baro lost");
+  }
 }
 
 void onPressure(uint32_t now, uint32_t pa) {
@@ -620,7 +632,21 @@ void onPressure(uint32_t now, uint32_t pa) {
 }
 
 void updateBaro(uint32_t now) {
-  if (!s.baroOK) return;
+  if (!s.fiveV) return;
+  if (!s.baroOK) {
+    // Lost (or never found): keep trying, in flight too. ~8 ms per attempt.
+    if (now - baroRetryMs >= BARO_RETRY_MS) {
+      baroRetryMs = now;
+      s.baroOK = baroTryBegin(0x76) || baroTryBegin(0x77);
+      if (s.baroOK) {
+        baroStep = BaroStep::IDLE;
+        baroFails = 0;
+        baroStepMs = now;
+        logf("# Barometer recovered");
+      }
+    }
+    return;
+  }
   uint32_t v;
   switch (baroStep) {
     case BaroStep::IDLE:
@@ -644,6 +670,10 @@ void updateBaro(uint32_t now) {
       int32_t pa = baroCompensate(baroD1, v);
       if (pa < 1000 || pa > 120000) return baroFailed();
       baroFails = 0;
+      // One wild reading must not fake an apogee: skip big jumps, but accept
+      // the 4th in a row so a real change (e.g. after a dropout) re-syncs.
+      if (s.pressurePa && labs(pa - static_cast<int32_t>(s.pressurePa)) > BARO_MAX_JUMP_PA && ++baroSpikes <= 3) break;
+      baroSpikes = 0;
       onPressure(now, static_cast<uint32_t>(pa));
       break;
     }
@@ -666,15 +696,11 @@ void updatePower(uint32_t now) {
   if (v > 0.0f && v < 6.0f) s.batteryMV = static_cast<uint16_t>(v * 1000.0f);
 }
 
-uint32_t sensorRetryMs = 0;
-uint8_t sensorRetriesLeft = 3;
-
 void initSensorBoard() {
   initIMU();
   rp2040.wdt_reset();
   initBaro();
   rp2040.wdt_reset();
-  sensorRetriesLeft = 3;
 }
 
 uint32_t dvrReadyAtMs = 0;
@@ -699,17 +725,6 @@ void setFiveV(bool on, uint32_t now) {
     dvrRecording = false;       // camera lost power
     dvrWanted = false;
   }
-}
-
-void retrySensors(uint32_t now) {
-  if (!s.fiveV || sensorRetriesLeft == 0 || (s.imuOK && s.baroOK)) return;
-  if (now - sensorRetryMs < 3000) return;
-  sensorRetryMs = now;
-  sensorRetriesLeft--;
-  if (!s.imuOK) initIMU();
-  rp2040.wdt_reset();
-  if (!s.baroOK) initBaro();
-  rp2040.wdt_reset();
 }
 
 // ============================================================== EEPROM flight log (24LC512)
@@ -1589,7 +1604,6 @@ void loop() {
   updateBaro(now);
   checkpoint(CP_POWER);
   updatePower(now);
-  retrySensors(now);
   if (Wire.getTimeoutFlag()) {
     Wire.clearTimeoutFlag();
     sendAlert(T::ALERT_I2C_BUS_RECOVERED, T::ALERT_WARNING, "I2C bus hang auto-recovered");
