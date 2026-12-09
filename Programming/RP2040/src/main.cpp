@@ -419,8 +419,11 @@ void calibratedQuat(float& w, float& x, float& y, float& z) {
 constexpr uint8_t IMU_WHO_AM_I = 0x0F, IMU_ID = 0x6C;  // LSM6DSO (and DSOX)
 constexpr uint8_t IMU_CTRL1_XL = 0x10, IMU_CTRL2_G = 0x11, IMU_CTRL3_C = 0x12, IMU_CTRL9_XL = 0x18;
 constexpr uint8_t IMU_OUTX_L_G = 0x22;                  // gyro XYZ then accel XYZ, 12 bytes
-constexpr uint8_t IMU_XL_104HZ_16G = 0x44, IMU_G_104HZ_2000DPS = 0x4C;
-constexpr float   IMU_ACC_MS2   = 0.488e-3f * 9.80665f;   // per LSB at +/-16 g
+// The board is fitted with an LSM6DSO32 (same ID and footprint as the LSM6DSO),
+// measured on the bench: FS code 01 is +/-32 g there, 0.976 mg/LSB. A plain
+// LSM6DSO would be +/-16 g, 0.488 mg/LSB, and the rest check below would flag it.
+constexpr uint8_t IMU_XL_104HZ_FS01 = 0x44, IMU_G_104HZ_2000DPS = 0x4C;
+constexpr float   IMU_ACC_MS2   = 0.976e-3f * 9.80665f;   // per LSB, LSM6DSO32 +/-32 g
 constexpr float   IMU_GYRO_RADS = 70e-3f * 0.0174532925f; // per LSB at +/-2000 dps
 constexpr uint8_t IMU_FAIL_READS  = 10;   // 100 ms of failed reads = lost
 constexpr uint8_t IMU_STUCK_READS = 25;   // identical output this long = chip stopped sampling
@@ -430,6 +433,8 @@ uint8_t imuAddr = 0x6A;
 uint8_t imuBadReads = 0, imuSameReads = 0;
 uint8_t imuLastRaw[12];
 uint32_t lastImuUs = 0, imuRetryMs = 0, imuAlertMs = 0;
+float imuRestSum = 0.0f;
+uint8_t imuRestN = 0;   // 255 = check done
 
 bool imuWrite(uint8_t reg, uint8_t v) {
   Wire.beginTransmission(imuAddr);
@@ -457,10 +462,10 @@ bool imuConfigure() {
     if (!imuRead(IMU_WHO_AM_I, &id, 1) || id != IMU_ID) continue;
     bool ok = imuWrite(IMU_CTRL3_C, 0x44) &&               // block data update + auto-increment
               imuWrite(IMU_CTRL9_XL, 0xE2) &&              // I3C off
-              imuWrite(IMU_CTRL1_XL, IMU_XL_104HZ_16G) &&
+              imuWrite(IMU_CTRL1_XL, IMU_XL_104HZ_FS01) &&
               imuWrite(IMU_CTRL2_G, IMU_G_104HZ_2000DPS) &&
               imuRead(IMU_CTRL1_XL, &c1, 1) && imuRead(IMU_CTRL2_G, &c2, 1);
-    if (ok && c1 == IMU_XL_104HZ_16G && c2 == IMU_G_104HZ_2000DPS) {
+    if (ok && c1 == IMU_XL_104HZ_FS01 && c2 == IMU_G_104HZ_2000DPS) {
       imuBadReads = imuSameReads = 0;
       return true;
     }
@@ -524,6 +529,23 @@ void updateIMU(uint32_t now) {
 
   float gyroDps = sqrtf(s.gx * s.gx + s.gy * s.gy + s.gz * s.gz) * 57.29578f;
   flight.imuSample(now, s.ax, s.ay, s.az, gyroDps);
+
+  // One-off sanity check on the ground: at rest the accelerometer must read 1 g.
+  // Catches a different IMU variant (wrong scale) before it matters.
+  if (imuRestN != 255 && flight.phase() == T::PHASE_IDLE && gyroDps < 3.0f) {
+    imuRestSum += sqrtf(s.ax * s.ax + s.ay * s.ay + s.az * s.az) / 9.80665f;
+    if (++imuRestN >= 100) {
+      float g = imuRestSum / imuRestN;
+      imuRestN = 255;
+      int mg = static_cast<int>(g * 1000.0f + 0.5f);  // printf has no %f here
+      logf("# IMU rest check: %d mg (expect ~1000)", mg);
+      if (g < 0.85f || g > 1.15f) {
+        char msg[T::ALERT_MESSAGE_LEN];
+        snprintf(msg, sizeof msg, "IMU reads %d mg at rest", mg);
+        sendAlert(T::ALERT_SENSOR_FAULT, T::ALERT_CRITICAL, msg);
+      }
+    }
+  }
 }
 
 // ============================================================== barometer (MS5607, non-blocking)
@@ -690,8 +712,15 @@ void initFuelGauge() {
 }
 
 void updatePower(uint32_t now) {
-  if (!s.fuelGaugeOK || now - lastPowerMs < 2000) return;
+  if (now - lastPowerMs < (s.fuelGaugeOK ? 2000u : 5000u)) return;
   lastPowerMs = now;
+  if (!s.fuelGaugeOK) {
+    // The gauge runs off the battery: on USB alone it isn't there. Pick it up
+    // when a battery is connected later (quiet: no log spam while absent).
+    if (flight.inFlight() || !fuelGauge.begin(&Wire)) return;
+    s.fuelGaugeOK = true;
+    logf("# Fuel gauge OK");
+  }
   float v = fuelGauge.cellVoltage();
   if (v > 0.0f && v < 6.0f) s.batteryMV = static_cast<uint16_t>(v * 1000.0f);
 }
@@ -1359,9 +1388,9 @@ void checkRadioCommands(uint32_t now) {
 
 void printStatus(uint32_t now) {
   static const char* names[] = {"IDLE", "ARMED", "BOOST", "COAST", "DESCENT", "CHUTE", "LANDED"};
-  logf("# phase=%s 5V=%d imu=%d baro=%d gps=%d fix=%d sats=%u lora=%d flash=%d(%u%%) rec=%d batt=%umV alt=%ddm",
+  logf("# phase=%s 5V=%d imu=%d baro=%d gps=%d fix=%d sats=%u lora=%d flash=%d(%u%%) rec=%d gauge=%d batt=%umV alt=%ddm",
        names[flight.phase()], s.fiveV, s.imuOK, s.baroOK, s.gpsOK, s.gpsFix, s.sats, s.loraOK,
-       s.flashOK, flashPercent(), s.recording, s.batteryMV, clamp16(flight.altitude() * 10.0f));
+       s.flashOK, flashPercent(), s.recording, s.fuelGaugeOK, s.batteryMV, clamp16(flight.altitude() * 10.0f));
   logf("# gps bytes=%lu ubx=%lu navpvt=%lu ckfail=%lu  uptime=%lus", (unsigned long)ubxBytes,
        (unsigned long)ubxValid, (unsigned long)navPvtCount, (unsigned long)ubxCkFail, (unsigned long)(now / 1000));
 }
