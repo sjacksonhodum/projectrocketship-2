@@ -1,2467 +1,1604 @@
+// Fireball FC - RP2040 rocket flight computer firmware.
+//
+// What it does
+//   - Reads GPS (UBX NAV-PVT), IMU (LSM6DSO), barometer (MS5607), fuel gauge.
+//   - Detects flight phases (src/flight.h): ARMED -> BOOST -> COAST -> DESCENT
+//     -> CHUTE -> LANDED, and starts/stops the camera + flight log by itself.
+//   - Sends telemetry over LoRa, logs to the external I2C EEPROM, and streams
+//     the same packets over USB for the web app (Programming/ground_station.html).
+//
+// Power
+//   - IDLE (disarmed): 5V rail (sensor board + camera) OFF, 1 Hz telemetry,
+//     LEDs dim, loop sleeps between 25 ms ticks.
+//   - ARM from the web app: 5V on, sensors on, camera starts, launch detection on.
+//   - In flight: LEDs and buzzer off, full-rate telemetry and logging.
+//   - LANDED: camera + log stop after 10 s, 5V off after 4 min, slow telemetry
+//     and a recovery beeper.
+//
+// No surprise reboots
+//   - USB printing never blocks (a stalled serial monitor can't trip the watchdog).
+//   - Every I2C transaction has a timeout; barometer reads are non-blocking.
+//   - Commands that could hurt a flight (5V off, clear log, calibrate, disarm...)
+//     are refused while flying.
+//   - If the watchdog (or a brownout) does reset the chip mid-flight, it comes
+//     back in the same flight phase with the same ground reference, keeps
+//     logging and restarts the camera - it does not sit on the ground in IDLE.
+//
+// USB serial commands (115200): PING, STATUS, ARM, DISARM, RECORD, STOP, DUMP,
+// CLEAR, CALIBRATE_IMU, CALIBRATE_BARO, 5VON, 5VOFF, MUTE, UNMUTE, DVRTEST,
+// RAWON, RAWOFF, HELP, or "TX:<hex command packet>" (same as over the radio).
+
 #include <Arduino.h>
 #include <SPI.h>
 #include <Wire.h>
+#include <ctype.h>
 #include <math.h>
-#include <string.h>
+#include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <Adafruit_Sensor.h>
-#include <Adafruit_LSM6DS.h>
 #include <Adafruit_LSM6DSOX.h>
 #include <Adafruit_NeoPixel.h>
 #include <Adafruit_MAX1704X.h>
 #include <RH_RF95.h>
 #include "hardware/watchdog.h"
 
-#define TELEMETRY_DEBUG_ASSERTS
-
 #include "packet.h"
+#include "flight.h"
 
+namespace T = Telemetry;
 
-constexpr uint32_t CHECKPOINT_MAGIC = 0x43503031;
+// ============================================================== pins
+constexpr uint8_t PIN_GPIO1_HIGH = 1;
+constexpr uint8_t PIN_LORA_SCK   = 2;
+constexpr uint8_t PIN_LORA_MOSI  = 3;
+constexpr uint8_t PIN_LORA_MISO  = 4;
+constexpr uint8_t PIN_LORA_CS    = 6;
+constexpr uint8_t PIN_LORA_INT   = 7;
+constexpr uint8_t PIN_SDA        = 8;
+constexpr uint8_t PIN_SCL        = 9;
+constexpr uint8_t PIN_LORA_RST   = 10;
+constexpr uint8_t PIN_LORA_EN    = 11;
+constexpr uint8_t PIN_GPS_TX     = 12;
+constexpr uint8_t PIN_GPS_RX     = 13;
+constexpr uint8_t PIN_BUZZER     = 15;
+constexpr uint8_t PIN_5V_EN      = 21;
+constexpr uint8_t PIN_DVR        = 22;
+constexpr uint8_t PIN_NEOPIXEL   = 25;
+
+// ============================================================== settings
+constexpr float    LORA_FREQ_MHZ   = 433.0f;
+constexpr uint8_t  LORA_SF         = 8;
+constexpr long     LORA_BW_HZ      = 250000;
+constexpr uint8_t  LORA_CR_DENOM   = 5;
+constexpr int8_t   LORA_TX_DBM     = 20;
+constexpr uint32_t GPS_BAUD        = 115200;
+
+constexpr uint32_t WATCHDOG_MS              = 2000;
+constexpr uint32_t TICK_ACTIVE_MS           = 10;     // armed / flying: 100 Hz IMU
+constexpr uint32_t TICK_IDLE_MS             = 25;     // idle / landed
+
+constexpr bool     DVR_START_ON_ARM         = true;   // camera rolls from ARM, not launch (no missed first second)
+constexpr uint32_t DVR_BOOT_MS              = 4000;   // camera boot time after 5V on before the button works
+constexpr uint32_t DVR_PRESS_MS             = 1000;
+constexpr uint32_t DVR_MIN_GAP_MS           = 1200;
+
+constexpr uint32_t STOP_AFTER_LANDING_MS    = 10000;
+constexpr uint32_t FIVE_V_OFF_AFTER_STOP_MS = 4UL * 60UL * 1000UL;
+constexpr uint32_t BEACON_AFTER_LANDING_MS  = 30000;
+constexpr uint32_t MANUAL_RECORD_DELAY_MS   = 3000;
+constexpr uint32_t MAX_MANUAL_RECORD_MS     = 15UL * 60UL * 1000UL;
+
+constexpr uint8_t  LED_COUNT                = 4;
+constexpr uint8_t  LED_BRIGHTNESS           = 40;
+constexpr uint8_t  BUZZER_VOLUME            = 10;
+constexpr uint16_t BUZZER_FREQ_HZ           = 2000;
+
+// Telemetry (radio) and log (EEPROM) intervals per phase, ms. 0 = off.
+struct Rates { uint16_t fastTx, orientTx, statusTx, fastLog, orientLog, statusLog; };
+const Rates RATES[7] = {
+    /* IDLE    */ {1000, 2000, 2000,  100,  500, 2000},  // logs only if RECORD was sent
+    /* ARMED   */ { 250, 1000, 2000,  100,  500, 2000},
+    /* BOOST   */ { 125,  500, 2000,   50,  200, 2000},
+    /* COAST   */ { 125,  500, 2000,   50,  200, 2000},
+    /* DESCENT */ { 250, 1000, 2000,  200, 1000, 2000},
+    /* CHUTE   */ { 250, 1000, 2000,  200, 1000, 2000},
+    /* LANDED  */ {2000,    0, 5000, 1000,    0, 5000},
+};
+
+// ============================================================== devices / state
+RH_RF95 rf95(PIN_LORA_CS, PIN_LORA_INT);
+Adafruit_LSM6DSOX imu;
+Adafruit_MAX17048 fuelGauge;
+Adafruit_NeoPixel pixels(LED_COUNT, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800);
+Flight::Detector flight;
+
+struct State {
+  // GPS
+  double lat = 0, lon = 0;
+  uint8_t sats = 0;
+  bool gpsFix = false, gpsOK = false;
+  uint32_t gpsUnixTime = 0;
+  // IMU (m/s^2, rad/s)
+  float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0;
+  bool imuOK = false;
+  // baro
+  uint32_t pressurePa = 101325;
+  float groundPa = 0;           // 0 = capture on next reading
+  bool baroOK = false;
+  // power
+  uint16_t batteryMV = 0;
+  bool fuelGaugeOK = false;
+  bool fiveV = false;
+  // log
+  bool flashOK = false, recording = false, logFull = false;
+  uint32_t flashBytes = 0, flashErrors = 0;
+  // radio
+  bool loraOK = false;
+  // misc
+  bool muted = false, warmRestart = false;
+} s;
+
+bool rawStream = false;          // RAWON: echo every packet over USB as hex
+
+// ============================================================== safe USB output
+// Serial.write() can block up to 1 s when a host has the port open but isn't
+// reading. Everything goes through here and is dropped instead of blocking.
+bool usbWrite(const char* buf, size_t n) {
+  if (!Serial || Serial.availableForWrite() < static_cast<int>(n)) return false;
+  Serial.write(reinterpret_cast<const uint8_t*>(buf), n);
+  return true;
+}
+
+void logf(const char* fmt, ...) {
+  char buf[160];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+  va_end(ap);
+  if (n < 0) return;
+  if (n > static_cast<int>(sizeof(buf)) - 2) n = sizeof(buf) - 2;
+  buf[n++] = '\n';
+  usbWrite(buf, n);
+}
+
+// Hex line, e.g. "A5 5A 02 01 ...". wait=true is for DUMP: waits (feeding the
+// watchdog) for room instead of dropping, and gives up after 500 ms.
+bool printHex(const uint8_t* b, size_t len, bool wait = false) {
+  static const char hex[] = "0123456789ABCDEF";
+  char line[T::MAX_PACKET_SIZE * 3 + 2];
+  if (len > T::MAX_PACKET_SIZE) len = T::MAX_PACKET_SIZE;
+  size_t p = 0;
+  for (size_t i = 0; i < len; i++) {
+    line[p++] = hex[b[i] >> 4];
+    line[p++] = hex[b[i] & 0x0F];
+    line[p++] = ' ';
+  }
+  line[p++] = '\n';
+  if (!wait) return usbWrite(line, p);
+  uint32_t start = millis();
+  while (!usbWrite(line, p)) {
+    if (!Serial || millis() - start > 500) return false;
+    rp2040.wdt_reset();
+    delay(1);
+  }
+  return true;
+}
+
+// ============================================================== reboot persistence
+// Watchdog scratch registers survive a watchdog/software reset (not a power
+// loss). scratch[4..7] belong to the SDK/bootrom - only 0..3 are used here.
+//   [0] last checkpoint (what was running when the watchdog fired)
+//   [1] magic
+//   [2] phase | flags | flight time (ds)
+//   [3] ground pressure (float bits)
+// Mixed with a hash of the build time so freshly flashed firmware never
+// "resumes" state left behind by the previous build.
+constexpr uint32_t fnv1a(const char* str, uint32_t h = 2166136261u) {
+  return *str ? fnv1a(str + 1, (h ^ static_cast<uint8_t>(*str)) * 16777619u) : h;
+}
+constexpr uint32_t SCRATCH_MAGIC = 0x46425632u ^ fnv1a(__DATE__ __TIME__);
 
 enum Checkpoint : uint32_t {
-  CP_LOOP_TOP           = 1,
-  CP_RADIO_COMMAND      = 2,
-  CP_SENSOR_UPDATE      = 3,
-  CP_RECORDING_START    = 4,
-  CP_RECORDING_PROMOTE  = 5,
-  CP_FLASH_DATA_WRITE   = 6,
-  CP_FLASH_HEADER_WRITE = 7,
-  CP_RADIO_AVAILABLE    = 8,
-  CP_RADIO_RECV         = 9,
-  CP_RADIO_SEND         = 10,
-  CP_SERIAL_COMMAND     = 11,
-  CP_DVR_PULSE          = 12,
-  CP_UPDATE_GPS         = 13,
-  CP_UPDATE_IMU         = 14,
-  CP_UPDATE_BAROMETER   = 15,
-  CP_UPDATE_POWER       = 16,
-  CP_UPDATE_FLASH       = 17,
-  CP_UPDATE_LORA        = 18,
-  CP_SENSOR_RETRY       = 19,
-  CP_FIVE_V_ENABLE      = 20,
-  CP_RETRY_CHECK        = 21,
-  CP_I2C_RECOVERY_CHECK = 22,
-  CP_RADIO_STUCK_CHECK  = 23,
-  CP_LAUNCH_DETECT      = 24,
-  CP_RECORDING_ARM      = 25,
-  CP_FIVE_V_AUTOOFF     = 26,
-  CP_DVR_SERVICE        = 27,
-  CP_BUZZER_UPDATE      = 28,
-  CP_NEOPIXEL_UPDATE    = 29,
-  CP_TX_POWER_RAMP      = 30,
-  CP_SEND_SCHEDULE      = 31
+  CP_LOOP = 1, CP_COMMANDS, CP_GPS, CP_IMU, CP_BARO, CP_POWER, CP_FLIGHT,
+  CP_RECORDING, CP_LOG_WRITE, CP_RADIO_TX, CP_RADIO_RX, CP_SENSOR_INIT, CP_UI, CP_DUMP
 };
 
-inline const char* checkpointName(uint32_t cp) {
-  switch (cp) {
-    case CP_LOOP_TOP:           return "loop top";
-    case CP_RADIO_COMMAND:      return "radio/serial command check";
-    case CP_SENSOR_UPDATE:      return "sensor update";
-    case CP_RECORDING_START:    return "recording start (DVR pulse)";
-    case CP_RECORDING_PROMOTE:  return "recording promote (3s arm elapsed)";
-    case CP_FLASH_DATA_WRITE:   return "flash data write";
-    case CP_FLASH_HEADER_WRITE: return "flash header write";
-    case CP_RADIO_AVAILABLE:    return "radio available() check";
-    case CP_RADIO_RECV:         return "radio recv()";
-    case CP_RADIO_SEND:         return "radio send()";
-    case CP_SERIAL_COMMAND:     return "serial command received";
-    case CP_DVR_PULSE:          return "DVR button-press pulse";
-    case CP_UPDATE_GPS:         return "updateGPS()";
-    case CP_UPDATE_IMU:         return "updateIMU()";
-    case CP_UPDATE_BAROMETER:   return "updateBarometer()";
-    case CP_UPDATE_POWER:       return "updatePower()";
-    case CP_UPDATE_FLASH:       return "updateFlash()";
-    case CP_UPDATE_LORA:        return "updateLoRa()";
-    case CP_SENSOR_RETRY:       return "sensor retry (IMU/baro re-probe)";
-    case CP_FIVE_V_ENABLE:      return "5V enable (sensor board re-probe)";
-    case CP_RETRY_CHECK:        return "retryFailedSensorBoardDevices() check";
-    case CP_I2C_RECOVERY_CHECK: return "checkI2cBusRecovery()";
-    case CP_RADIO_STUCK_CHECK:  return "checkRadioStuckInTx()";
-    case CP_LAUNCH_DETECT:      return "updateLaunchDetect()";
-    case CP_RECORDING_ARM:      return "updateRecordingArm()";
-    case CP_FIVE_V_AUTOOFF:     return "updateFiveVAutoOff()";
-    case CP_DVR_SERVICE:        return "serviceDvrTrigger()";
-    case CP_BUZZER_UPDATE:      return "buzzer update";
-    case CP_NEOPIXEL_UPDATE:    return "updateNeoPixels()";
-    case CP_TX_POWER_RAMP:      return "TX power ramp step";
-    case CP_SEND_SCHEDULE:      return "FAST/STATUS/ORIENTATION send schedule";
-    default:                    return "none/unknown";
-  }
+inline void checkpoint(Checkpoint cp) { watchdog_hw->scratch[0] = cp; }
+
+constexpr uint8_t PF_RECORDING = 1 << 4, PF_5V = 1 << 5, PF_MUTED = 1 << 6, PF_DVR = 1 << 7;
+bool dvrWanted = false;
+bool dvrRecording = false;   // what we believe the camera is doing
+
+void persistToScratch(uint32_t now) {
+  uint32_t ds = flight.flightTimeMs(now) / 100;
+  if (ds > 0xFFFFFF) ds = 0xFFFFFF;
+  uint32_t v = flight.phase() | (s.recording ? PF_RECORDING : 0) | (s.fiveV ? PF_5V : 0) |
+               (s.muted ? PF_MUTED : 0) | (dvrWanted ? PF_DVR : 0) | (ds << 8);
+  uint32_t g;
+  memcpy(&g, &s.groundPa, sizeof g);
+  watchdog_hw->scratch[2] = v;
+  watchdog_hw->scratch[3] = g;
+  watchdog_hw->scratch[1] = SCRATCH_MAGIC;
 }
 
-bool verboseCheckpoints = false;
-
-inline void setCheckpoint(Checkpoint cp) {
-  watchdog_hw->scratch[0] = static_cast<uint32_t>(cp);
-  watchdog_hw->scratch[1] = CHECKPOINT_MAGIC;
-
-  if (verboseCheckpoints) {
-    Serial.print("CP ");
-    Serial.print(static_cast<uint32_t>(cp));
-    Serial.print(" @");
-    Serial.print(millis());
-    Serial.print("ms: ");
-    Serial.println(checkpointName(cp));
-  }
-}
-
-inline uint32_t lastCheckpointBeforeThisBoot() {
-  if (watchdog_hw->scratch[1] != CHECKPOINT_MAGIC) {
-    return 0;
-  }
-  return watchdog_hw->scratch[0];
-}
-
-inline void setLastTxPowerScratch(int8_t dbm) {
-  watchdog_hw->scratch[2] = static_cast<uint32_t>(dbm);
-}
-
-inline int8_t lastTxPowerBeforeThisBoot() {
-  if (watchdog_hw->scratch[1] != CHECKPOINT_MAGIC) {
-    return -128;
-  }
-  return static_cast<int8_t>(watchdog_hw->scratch[2]);
-}
-
-inline const char* resetReasonName(RP2040::resetReason_t reason) {
-  switch (reason) {
-    case RP2040::PWRON_RESET:    return "PWRON_RESET (genuine power-on)";
-    case RP2040::RUN_PIN_RESET:  return "RUN_PIN_RESET (reset line pulsed - check for a loose/flaky connector or wiring)";
-    case RP2040::SOFT_RESET:     return "SOFT_RESET (software-requested reset)";
-    case RP2040::WDT_RESET:      return "WDT_RESET (watchdog timeout - see checkpoint above)";
-    case RP2040::DEBUG_RESET:    return "DEBUG_RESET (debugger/picotool reset)";
-    case RP2040::GLITCH_RESET:   return "GLITCH_RESET (core voltage glitch detector tripped)";
-    case RP2040::BROWNOUT_RESET: return "BROWNOUT_RESET (voltage dip)";
-    default:                     return "UNKNOWN_RESET";
-  }
-}
-
-
-constexpr uint32_t GPS_BAUD = 115200;
-
-constexpr uint32_t FAST_INTERVAL_MS = 125;
-constexpr uint32_t STATUS_INTERVAL_MS = 2000;
-constexpr uint32_t ORIENTATION_INTERVAL_MS = 500;
-
-
-
-Adafruit_LSM6DSOX lsm6dso;
-
-
-constexpr uint8_t GPS_SERIAL_TX_PIN = 12;
-constexpr uint8_t GPS_SERIAL_RX_PIN = 13;
-
-
-constexpr uint8_t RFM95_SCK_PIN = 2;
-constexpr uint8_t RFM95_MOSI_PIN = 3;
-constexpr uint8_t RFM95_MISO_PIN = 4;
-constexpr uint8_t RFM95_CS = 6;
-constexpr uint8_t RFM95_RST = 10;
-constexpr uint8_t RFM95_INT = 7;
-
-constexpr uint8_t LORA_EN_PIN = 11;
-
-constexpr float RF95_FREQ_MHZ = 433.0;
-
-constexpr uint8_t RF95_SPREADING_FACTOR = 8;
-constexpr long RF95_BANDWIDTH_HZ = 250000;
-constexpr uint8_t RF95_CODING_RATE_DENOM = 5;
-constexpr int8_t RF95_TX_POWER_DBM = 20;
-
-RH_RF95 rf95(RFM95_CS, RFM95_INT);
-
-
-constexpr uint8_t GPIO1_ALWAYS_HIGH_PIN = 1;
-
-
-constexpr uint8_t FIVE_V_SWITCH_PIN = 21;
-
-bool fiveVEnabled = true;
-
-
-constexpr uint8_t DVR_TRIGGER_PIN = 22;
-
-
-Adafruit_MAX17048 maxlipo;
-
-
-constexpr uint8_t BUZZER_PIN = 15;
-
-
-constexpr uint8_t NEOPIXEL_PIN = 25;
-constexpr uint8_t NEOPIXEL_COUNT = 4;
-constexpr uint8_t NEOPIXEL_BRIGHTNESS = 110;
-
-Adafruit_NeoPixel pixels(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
-
-
-struct TelemetryState {
-  double latitude = 0.0;
-  double longitude = 0.0;
-  double gpsAltitude = 0.0;
-  uint8_t gpsSatellites = 0;
-  bool gpsFix = false;
-  bool gpsOK = false;
-
-  uint32_t gpsUnixTime = 0;
-
-  float accelX = 0.0;
-  float accelY = 0.0;
-  float accelZ = 0.0;
-  float gyroX = 0.0;
-  float gyroY = 0.0;
-  float gyroZ = 0.0;
-  bool imuOK = false;
-
-  float baroAltitude = 0.0;
-  uint32_t baroPressure = 101325;
-  bool baroOK = false;
-
-  uint16_t batteryMV = 0;
-  bool fiveVActive = true;
-  bool fuelGaugeOK = false;
-
-  bool recording = false;
-  bool flashOK = false;
-  bool loraOK = false;
-  uint16_t flashPercent = 0;
-  uint32_t flashBytesWritten = 0;
-  uint32_t flashErrors = 0;
-  int8_t loraRSSI = -127;
-  int8_t loraSNR = 0;
-};
-
-TelemetryState telemetry;
-
-bool anyCriticalSensorFault() {
-  return !telemetry.imuOK || !telemetry.baroOK || !telemetry.fuelGaugeOK;
-}
-
-
-uint16_t fastSequence = 0;
-uint16_t statusSequence = 0;
-uint16_t orientationSequence = 0;
-uint16_t ackSequence = 0;
-uint16_t alertSequence = 0;
-
-bool verboseRawPackets = false;
-
-uint8_t packetBuffer[64];
-
-
+// ============================================================== GPS (u-blox UBX)
 void processUBXByte(uint8_t b);
-extern uint8_t ubxClass;
-extern uint8_t ubxId;
-extern uint8_t ubxPayload[];
-extern bool ubxLastMessageIsFresh;
+uint8_t ubxClass = 0, ubxId = 0;
+uint8_t ubxPayload[92];
+bool ubxFresh = false;
+uint32_t ubxLastValidMs = 0, ubxBytes = 0, ubxValid = 0, ubxCkFail = 0, navPvtCount = 0;
+bool ubxEverValid = false;
 
-void sendUBX(uint8_t msgClass, uint8_t msgId, const uint8_t* payload, uint16_t length) {
-  uint8_t ckA = 0;
-  uint8_t ckB = 0;
-
-  auto checksum = [&](uint8_t b) {
-    ckA = static_cast<uint8_t>(ckA + b);
-    ckB = static_cast<uint8_t>(ckB + ckA);
-  };
-
+void sendUBX(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len) {
+  uint8_t a = 0, b = 0;
+  auto ck = [&](uint8_t x) { a += x; b += a; Serial1.write(x); };
   Serial1.write(0xB5);
   Serial1.write(0x62);
-
-  Serial1.write(msgClass);
-  checksum(msgClass);
-  Serial1.write(msgId);
-  checksum(msgId);
-
-  uint8_t lenLow = length & 0xFF;
-  uint8_t lenHigh = (length >> 8) & 0xFF;
-  Serial1.write(lenLow);
-  checksum(lenLow);
-  Serial1.write(lenHigh);
-  checksum(lenHigh);
-
-  for (uint16_t i = 0; i < length; i++) {
-    Serial1.write(payload[i]);
-    checksum(payload[i]);
-  }
-
-  Serial1.write(ckA);
-  Serial1.write(ckB);
+  ck(cls); ck(id); ck(len & 0xFF); ck(len >> 8);
+  for (uint16_t i = 0; i < len; i++) ck(payload[i]);
+  Serial1.write(a);
+  Serial1.write(b);
 }
 
-bool waitForUBXAck(uint8_t msgClass, uint8_t msgId, uint32_t timeoutMs) {
-  uint32_t deadline = millis() + timeoutMs;
-
-  while (millis() < deadline) {
-    while (Serial1.available() > 0) {
-      processUBXByte(static_cast<uint8_t>(Serial1.read()));
-
-      if (ubxLastMessageIsFresh) {
-        ubxLastMessageIsFresh = false;
-
-        if (ubxClass == 0x05 && ubxPayload[0] == msgClass && ubxPayload[1] == msgId) {
-          return ubxId == 0x01;
+bool sendUBXConfig(const char* label, uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len) {
+  for (uint8_t attempt = 0; attempt < 3; attempt++) {
+    sendUBX(cls, id, payload, len);
+    uint32_t start = millis();
+    while (millis() - start < 250) {
+      while (Serial1.available() > 0) {
+        processUBXByte(static_cast<uint8_t>(Serial1.read()));
+        if (ubxFresh) {
+          ubxFresh = false;
+          if (ubxClass == 0x05 && ubxPayload[0] == cls && ubxPayload[1] == id) {
+            if (ubxId == 0x01) return true;
+          }
         }
       }
+      delay(1);
     }
-
-    __asm volatile("wfi");
   }
-
+  logf("# GPS config '%s' not acknowledged", label);
   return false;
 }
 
-void sendUBXConfig(const char* label, uint8_t msgClass, uint8_t msgId,
-                    const uint8_t* payload, uint16_t length) {
-  constexpr uint8_t maxAttempts = 5;
-
-  for (uint8_t attempt = 1; attempt <= maxAttempts; attempt++) {
-    sendUBX(msgClass, msgId, payload, length);
-
-    if (waitForUBXAck(msgClass, msgId, 250)) {
-      Serial.print("  ");
-      Serial.print(label);
-      Serial.println(": ACKed");
-      return;
-    }
+void configureGPS() {
+  const uint8_t rate10Hz[6] = {0x64, 0x00, 0x01, 0x00, 0x01, 0x00};
+  sendUBXConfig("CFG-RATE 10Hz", 0x06, 0x08, rate10Hz, 6);
+  for (uint8_t nmea = 0; nmea <= 5; nmea++) {   // GGA, GLL, GSA, GSV, RMC, VTG off
+    const uint8_t p[3] = {0xF0, nmea, 0};
+    sendUBXConfig("CFG-MSG NMEA off", 0x06, 0x01, p, 3);
   }
-
-  Serial.print("  ");
-  Serial.print(label);
-  Serial.println(
-      ": NOT acknowledged after 5 attempts - module isn't responding to "
-      "our commands at all (check GP0 -> GPS RX wiring) or rejected it "
-      "(NAK). GPS behavior is unconfigured/unknown from here.");
+  const uint8_t pvt[3] = {0x01, 0x07, 1};
+  sendUBXConfig("CFG-MSG NAV-PVT on", 0x06, 0x01, pvt, 3);
 }
 
-void configureGPSRate() {
-  uint8_t payload[6] = {
-      0x64, 0x00,
-      0x01, 0x00,
-      0x01, 0x00,
-  };
-
-  sendUBXConfig("CFG-RATE 10Hz", 0x06, 0x08, payload, sizeof(payload));
+int32_t readI32LE(const uint8_t* b, uint16_t o) {
+  return static_cast<int32_t>(T::readU32(b, o));
 }
 
-void setMessageRate(const char* label, uint8_t msgClass, uint8_t msgId, uint8_t rate) {
-  uint8_t payload[3] = {msgClass, msgId, rate};
-  sendUBXConfig(label, 0x06, 0x01, payload, sizeof(payload));
-}
-
-void configureGPSProtocol() {
-  constexpr uint8_t NMEA_GGA = 0x00;
-  constexpr uint8_t NMEA_GLL = 0x01;
-  constexpr uint8_t NMEA_GSA = 0x02;
-  constexpr uint8_t NMEA_GSV = 0x03;
-  constexpr uint8_t NMEA_RMC = 0x04;
-  constexpr uint8_t NMEA_VTG = 0x05;
-
-  setMessageRate("CFG-MSG NMEA-GGA off", 0xF0, NMEA_GGA, 0);
-  setMessageRate("CFG-MSG NMEA-GLL off", 0xF0, NMEA_GLL, 0);
-  setMessageRate("CFG-MSG NMEA-GSA off", 0xF0, NMEA_GSA, 0);
-  setMessageRate("CFG-MSG NMEA-GSV off", 0xF0, NMEA_GSV, 0);
-  setMessageRate("CFG-MSG NMEA-RMC off", 0xF0, NMEA_RMC, 0);
-  setMessageRate("CFG-MSG NMEA-VTG off", 0xF0, NMEA_VTG, 0);
-
-  setMessageRate("CFG-MSG NAV-PVT on", 0x01, 0x07, 1);
-}
-
-
-constexpr uint16_t UBX_NAV_PVT_LENGTH = 92;
-constexpr uint16_t UBX_PAYLOAD_BUFFER_SIZE = 92;
-
-enum class UBXState : uint8_t {
-  SYNC1,
-  SYNC2,
-  CLASS,
-  ID,
-  LEN1,
-  LEN2,
-  PAYLOAD,
-  CK_A,
-  CK_B,
-};
-
-UBXState ubxState = UBXState::SYNC1;
-uint8_t ubxClass = 0;
-uint8_t ubxId = 0;
-uint16_t ubxLength = 0;
-uint16_t ubxPayloadIndex = 0;
-uint8_t ubxPayload[UBX_PAYLOAD_BUFFER_SIZE];
-uint8_t ubxCkA = 0;
-uint8_t ubxCkB = 0;
-
-bool ubxEverValid = false;
-uint32_t lastUBXValidMs = 0;
-uint32_t ubxChecksumFailures = 0;
-uint32_t ubxBytesReceived = 0;
-uint32_t ubxValidMessageCount = 0;
-uint32_t navPvtValidCount = 0;
-
-bool ubxLastMessageIsFresh = false;
-
-int32_t readI32LE(const uint8_t* buffer, uint16_t offset) {
-  uint32_t value =
-      static_cast<uint32_t>(buffer[offset]) |
-      (static_cast<uint32_t>(buffer[offset + 1]) << 8) |
-      (static_cast<uint32_t>(buffer[offset + 2]) << 16) |
-      (static_cast<uint32_t>(buffer[offset + 3]) << 24);
-  return static_cast<int32_t>(value);
-}
-
-uint32_t civilUTCToUnixTime(int y, unsigned m, unsigned d, unsigned hh, unsigned mm, unsigned ss) {
+uint32_t civilToUnix(int y, unsigned m, unsigned d, unsigned hh, unsigned mm, unsigned ss) {
   y -= m <= 2;
   const int era = (y >= 0 ? y : y - 399) / 400;
   const unsigned yoe = static_cast<unsigned>(y - era * 400);
   const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
   const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
   const int32_t days = era * 146097 + static_cast<int32_t>(doe) - 719468;
-
   return static_cast<uint32_t>(days) * 86400UL + hh * 3600UL + mm * 60UL + ss;
 }
 
-void handleNavPvt(const uint8_t* payload) {
-  navPvtValidCount++;
-
-  uint16_t utcYear = static_cast<uint16_t>(payload[4] | (payload[5] << 8));
-  uint8_t utcMonth = payload[6];
-  uint8_t utcDay = payload[7];
-  uint8_t utcHour = payload[8];
-  uint8_t utcMin = payload[9];
-  uint8_t utcSec = payload[10];
-  uint8_t validFlags = payload[11];
-  bool utcDateTimeValid = (validFlags & 0x03) == 0x03;
-
-  if (utcDateTimeValid && utcYear >= 2020 && utcYear <= 2099) {
-    telemetry.gpsUnixTime =
-        civilUTCToUnixTime(utcYear, utcMonth, utcDay, utcHour, utcMin, utcSec);
+void handleNavPvt(const uint8_t* p) {
+  navPvtCount++;
+  uint16_t year = static_cast<uint16_t>(p[4] | (p[5] << 8));
+  if ((p[11] & 0x03) == 0x03 && year >= 2020 && year <= 2099) {
+    s.gpsUnixTime = civilToUnix(year, p[6], p[7], p[8], p[9], p[10]);
   }
-
-  uint8_t fixType = payload[20];
-  uint8_t flags = payload[21];
-  bool gnssFixOK = (flags & 0x01) != 0;
-  uint8_t numSV = payload[23];
-
-  int32_t lonRaw = readI32LE(payload, 24);
-  int32_t latRaw = readI32LE(payload, 28);
-  int32_t hMSLRaw = readI32LE(payload, 36);
-
-  telemetry.gpsSatellites = static_cast<uint8_t>(numSV <= 50 ? numSV : 0);
-
-  bool fixGood = gnssFixOK && fixType >= 3;
-  telemetry.gpsFix = fixGood;
-
-  if (!fixGood) {
-    return;
-  }
-
-  double lat = latRaw / 1.0e7;
-  double lon = lonRaw / 1.0e7;
-  double altitude = hMSLRaw / 1000.0;
-
+  bool fix = (p[21] & 0x01) && p[20] >= 3;
+  s.sats = p[23] <= 50 ? p[23] : 0;
+  s.gpsFix = fix;
+  if (!fix) return;
+  double lat = readI32LE(p, 28) / 1.0e7;
+  double lon = readI32LE(p, 24) / 1.0e7;
   if (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) {
-    telemetry.latitude = lat;
-    telemetry.longitude = lon;
-  }
-  if (altitude >= -1000.0 && altitude <= 10000.0) {
-    telemetry.gpsAltitude = altitude;
+    s.lat = lat;
+    s.lon = lon;
   }
 }
+
+enum class UBX : uint8_t { SYNC1, SYNC2, CLASS, ID, LEN1, LEN2, PAYLOAD, CK_A, CK_B };
+UBX ubxState = UBX::SYNC1;
+uint16_t ubxLen = 0, ubxIdx = 0;
+uint8_t ubxCkA = 0, ubxCkB = 0;
 
 void processUBXByte(uint8_t b) {
+  auto ck = [&](uint8_t x) { ubxCkA += x; ubxCkB += ubxCkA; };
   switch (ubxState) {
-    case UBXState::SYNC1:
-      ubxState = (b == 0xB5) ? UBXState::SYNC2 : UBXState::SYNC1;
+    case UBX::SYNC1: ubxState = (b == 0xB5) ? UBX::SYNC2 : UBX::SYNC1; break;
+    case UBX::SYNC2: ubxState = (b == 0x62) ? UBX::CLASS : UBX::SYNC1; break;
+    case UBX::CLASS: ubxClass = b; ubxCkA = 0; ubxCkB = 0; ck(b); ubxState = UBX::ID; break;
+    case UBX::ID:    ubxId = b; ck(b); ubxState = UBX::LEN1; break;
+    case UBX::LEN1:  ubxLen = b; ck(b); ubxState = UBX::LEN2; break;
+    case UBX::LEN2:
+      ubxLen |= static_cast<uint16_t>(b) << 8;
+      ck(b);
+      ubxIdx = 0;
+      ubxState = ubxLen == 0 ? UBX::CK_A : UBX::PAYLOAD;
       break;
-
-    case UBXState::SYNC2:
-      ubxState = (b == 0x62) ? UBXState::CLASS : UBXState::SYNC1;
+    case UBX::PAYLOAD:
+      if (ubxIdx < sizeof(ubxPayload)) ubxPayload[ubxIdx] = b;
+      ck(b);
+      if (++ubxIdx >= ubxLen) ubxState = UBX::CK_A;
       break;
-
-    case UBXState::CLASS:
-      ubxClass = b;
-      ubxCkA = b;
-      ubxCkB = b;
-      ubxState = UBXState::ID;
+    case UBX::CK_A:
+      if (b != ubxCkA) { ubxCkFail++; ubxState = UBX::SYNC1; break; }
+      ubxState = UBX::CK_B;
       break;
-
-    case UBXState::ID:
-      ubxId = b;
-      ubxCkA = static_cast<uint8_t>(ubxCkA + b);
-      ubxCkB = static_cast<uint8_t>(ubxCkB + ubxCkA);
-      ubxState = UBXState::LEN1;
-      break;
-
-    case UBXState::LEN1:
-      ubxLength = b;
-      ubxCkA = static_cast<uint8_t>(ubxCkA + b);
-      ubxCkB = static_cast<uint8_t>(ubxCkB + ubxCkA);
-      ubxState = UBXState::LEN2;
-      break;
-
-    case UBXState::LEN2:
-      ubxLength |= (static_cast<uint16_t>(b) << 8);
-      ubxCkA = static_cast<uint8_t>(ubxCkA + b);
-      ubxCkB = static_cast<uint8_t>(ubxCkB + ubxCkA);
-      ubxPayloadIndex = 0;
-      ubxState = (ubxLength == 0) ? UBXState::CK_A : UBXState::PAYLOAD;
-      break;
-
-    case UBXState::PAYLOAD:
-      if (ubxPayloadIndex < UBX_PAYLOAD_BUFFER_SIZE) {
-        ubxPayload[ubxPayloadIndex] = b;
-      }
-      ubxCkA = static_cast<uint8_t>(ubxCkA + b);
-      ubxCkB = static_cast<uint8_t>(ubxCkB + ubxCkA);
-      ubxPayloadIndex++;
-      if (ubxPayloadIndex >= ubxLength) {
-        ubxState = UBXState::CK_A;
-      }
-      break;
-
-    case UBXState::CK_A:
-      if (b != ubxCkA) {
-        ubxChecksumFailures++;
-        ubxState = UBXState::SYNC1;
-        break;
-      }
-      ubxState = UBXState::CK_B;
-      break;
-
-    case UBXState::CK_B:
+    case UBX::CK_B:
       if (b == ubxCkB) {
         ubxEverValid = true;
-        lastUBXValidMs = millis();
-        ubxLastMessageIsFresh = true;
-        ubxValidMessageCount++;
-
-        if (ubxClass == 0x01 && ubxId == 0x07 && ubxLength == UBX_NAV_PVT_LENGTH) {
-          handleNavPvt(ubxPayload);
-        }
+        ubxLastValidMs = millis();
+        ubxFresh = true;
+        ubxValid++;
+        if (ubxClass == 0x01 && ubxId == 0x07 && ubxLen == 92) handleNavPvt(ubxPayload);
       } else {
-        ubxChecksumFailures++;
+        ubxCkFail++;
       }
-      ubxState = UBXState::SYNC1;
+      ubxState = UBX::SYNC1;
       break;
   }
 }
 
-void updateGPS() {
-  while (Serial1.available() > 0) {
-    ubxBytesReceived++;
+void updateGPS(uint32_t now) {
+  int budget = 600;  // bounded per loop
+  while (Serial1.available() > 0 && budget-- > 0) {
+    ubxBytes++;
     processUBXByte(static_cast<uint8_t>(Serial1.read()));
   }
-
-  telemetry.gpsOK = ubxEverValid;
-
-  if (!ubxEverValid || (millis() - lastUBXValidMs) >= 5000) {
-    telemetry.gpsOK = false;
-    telemetry.gpsFix = false;
-  }
+  s.gpsOK = ubxEverValid && (now - ubxLastValidMs) < 5000;
+  if (!s.gpsOK) s.gpsFix = false;
 }
 
-
-uint8_t BUZZER_VOLUME = 10;
-constexpr uint16_t BUZZER_FREQ_HZ = 2000;
-
-struct BeepStep {
-  uint16_t onMs;
-  uint16_t offMs;
-};
-
-const BeepStep BEEP_BOOT[] = {{800, 0}};
-const BeepStep BEEP_GPS_LOCK[] = {{120, 120}, {120, 0}};
-const BeepStep BEEP_RECORDING_START[] = {{100, 100}, {100, 100}, {100, 0}};
-const BeepStep BEEP_RECORDING_STOP[] =
-    {{100, 100}, {100, 100}, {100, 100}, {100, 100}, {100, 0}};
-
-const BeepStep BEEP_HEARTBEAT_IDLE[] = {{60, 940}};
-const BeepStep BEEP_HEARTBEAT_RECORDING[] = {{50, 150}};
-const BeepStep BEEP_FAULT[] = {{80, 150}};
-const BeepStep BEEP_RECOVERY[] = {{700, 700}};
-
-enum class BuzzerPhase : uint8_t { IDLE, TONE_ON, TONE_OFF };
-
-bool buzzerMuted = false;
-
-const BeepStep* buzzerPattern = nullptr;
-uint8_t buzzerStepCount = 0;
-uint8_t buzzerStepIndex = 0;
-bool buzzerRepeating = false;
-bool buzzerEventActive = false;
-BuzzerPhase buzzerPhase = BuzzerPhase::IDLE;
-uint32_t buzzerPhaseStartMs = 0;
-
-void buzzerEnterPhase(BuzzerPhase phase, uint32_t now) {
-  buzzerPhase = phase;
-  buzzerPhaseStartMs = now;
-  if (phase == BuzzerPhase::TONE_ON) {
-    analogWrite(BUZZER_PIN, buzzerMuted ? 0 : BUZZER_VOLUME);
-  } else {
-    analogWrite(BUZZER_PIN, 0);
-  }
-}
-
-void buzzerSetPattern(const BeepStep* steps, uint8_t count, bool repeating, bool isEvent) {
-  if (!isEvent && buzzerPattern == steps) {
-    return;
-  }
-  buzzerPattern = steps;
-  buzzerStepCount = count;
-  buzzerStepIndex = 0;
-  buzzerRepeating = repeating;
-  buzzerEventActive = isEvent;
-  buzzerEnterPhase(BuzzerPhase::TONE_ON, millis());
-}
-
-template <size_t N>
-void triggerEventBeep(const BeepStep (&steps)[N]) {
-  buzzerSetPattern(steps, N, false, true);
-}
-
-void setBuzzerMuted(bool muted) {
-  buzzerMuted = muted;
-  if (muted && buzzerPhase == BuzzerPhase::TONE_ON) {
-    analogWrite(BUZZER_PIN, 0);
-  }
-}
-
-void updateBuzzer() {
-  if (buzzerPattern == nullptr || buzzerPhase == BuzzerPhase::IDLE) {
-    return;
-  }
-
-  uint32_t now = millis();
-  const BeepStep& step = buzzerPattern[buzzerStepIndex];
-  uint32_t elapsed = now - buzzerPhaseStartMs;
-
-  if (buzzerPhase == BuzzerPhase::TONE_ON) {
-    if (elapsed >= step.onMs) {
-      buzzerEnterPhase(BuzzerPhase::TONE_OFF, now);
-    }
-    return;
-  }
-
-  if (elapsed >= step.offMs) {
-    buzzerStepIndex++;
-    if (buzzerStepIndex >= buzzerStepCount) {
-      if (buzzerRepeating) {
-        buzzerStepIndex = 0;
-      } else {
-        buzzerPattern = nullptr;
-        buzzerPhase = BuzzerPhase::IDLE;
-        buzzerEventActive = false;
-        analogWrite(BUZZER_PIN, 0);
-        return;
-      }
-    }
-    buzzerEnterPhase(BuzzerPhase::TONE_ON, now);
-  }
-}
-
-
-constexpr float ACCEL_LAUNCH_THRESHOLD_G = 3.0f;
-constexpr uint32_t LAUNCH_SUSTAIN_MS = 150;
-constexpr uint32_t MAX_RECORDING_DURATION_MS = 10UL * 60UL * 1000UL;
-constexpr float LANDED_ACCEL_LOW_G = 0.7f;
-constexpr float LANDED_ACCEL_HIGH_G = 1.3f;
-constexpr uint32_t LANDED_SUSTAIN_MS = 5000;
-constexpr uint32_t MIN_RECORDING_BEFORE_LANDING_CHECK_MS = 3000;
-constexpr uint32_t RECOVERY_BEACON_GRACE_MS = 30000;
-
-constexpr uint32_t MANUAL_OVERRIDE_COOLDOWN_MS = 10000;
-uint32_t manualOverrideUntilMs = 0;
-
-void noteManualRecordingOverride(uint32_t now) {
-  manualOverrideUntilMs = now + MANUAL_OVERRIDE_COOLDOWN_MS;
-}
-
-uint32_t launchCandidateStartMs = 0;
-uint32_t recordingStartMs = 0;
-uint32_t landedCandidateStartMs = 0;
-uint32_t recordingStoppedAtMs = 0;
-bool recoveryBeaconActive = false;
-
-
-constexpr uint32_t DVR_TRIGGER_GROUND_MS = 1000;
-constexpr uint32_t DVR_TRIGGER_MIN_GAP_MS = 1200;
-
-bool dvrPulseActive = false;
-uint32_t dvrPulseEndAt = 0;
-uint32_t dvrNextPulseAt = 0;
-
-void setDvrFloating() {
-  pinMode(DVR_TRIGGER_PIN, INPUT);
-}
-
-void pullDvrToGround() {
-  digitalWrite(DVR_TRIGGER_PIN, LOW);
-  pinMode(DVR_TRIGGER_PIN, OUTPUT);
-}
-
-void triggerDvrRecordToggle() {
-  uint32_t now = millis();
-  if (dvrPulseActive) return;
-  if ((int32_t)(now - dvrNextPulseAt) < 0) return;
-  setCheckpoint(CP_DVR_PULSE);
-  pullDvrToGround();
-  dvrPulseActive = true;
-  dvrPulseEndAt = now + DVR_TRIGGER_GROUND_MS;
-  dvrNextPulseAt = now + DVR_TRIGGER_MIN_GAP_MS;
-}
-
-void serviceDvrTrigger(uint32_t now) {
-  if (!dvrPulseActive) return;
-  if ((int32_t)(now - dvrPulseEndAt) < 0) return;
-  dvrPulseActive = false;
-  setDvrFloating();
-}
-
-
-constexpr uint32_t DATA_RECORDING_START_DELAY_MS = 3000;
-constexpr uint32_t FIVE_V_OFF_AFTER_STOP_MS = 4UL * 60UL * 1000UL;
-
-bool dataRecordingArmed = false;
-uint32_t dataRecordingArmedAtMs = 0;
-
-bool fiveVOffScheduled = false;
-uint32_t fiveVOffAtMs = 0;
-
-void setFiveVEnabled(bool enabled);
-void sendAlert(Telemetry::AlertCode code, Telemetry::AlertSeverity severity, const char* message);
-
-
-bool startRecording(uint32_t now) {
-  if (telemetry.recording || dataRecordingArmed) {
-    return false;
-  }
-  if (telemetry.flashOK && telemetry.flashPercent >= 99) {
-    Serial.println("Start recording refused: flash full - send CLEAR first.");
-    return false;
-  }
-
-  triggerDvrRecordToggle();
-
-  if (!fiveVEnabled) {
-    Serial.println("Start recording: DVR triggered, but data logging refused (5V rail is off).");
-    return false;
-  }
-
-  fiveVOffScheduled = false;
-
-  setCheckpoint(CP_RECORDING_START);
-  dataRecordingArmed = true;
-  dataRecordingArmedAtMs = now + DATA_RECORDING_START_DELAY_MS;
-  return true;
-}
-
-void stopRecording(uint32_t now) {
-  bool wasRecordingOrArmed = telemetry.recording || dataRecordingArmed;
-  dataRecordingArmed = false;
-
-  if (wasRecordingOrArmed) {
-    triggerDvrRecordToggle();
-  }
-
-  if (telemetry.recording) {
-    telemetry.recording = false;
-    launchCandidateStartMs = 0;
-    recordingStoppedAtMs = now;
-    triggerEventBeep(BEEP_RECORDING_STOP);
-  }
-
-  if (wasRecordingOrArmed) {
-    fiveVOffScheduled = true;
-    fiveVOffAtMs = now + FIVE_V_OFF_AFTER_STOP_MS;
-  }
-}
-
-void updateRecordingArm(uint32_t now) {
-  if (!dataRecordingArmed) return;
-  if (!fiveVEnabled) {
-    dataRecordingArmed = false;
-    return;
-  }
-  if ((int32_t)(now - dataRecordingArmedAtMs) < 0) return;
-
-  setCheckpoint(CP_RECORDING_PROMOTE);
-  dataRecordingArmed = false;
-  telemetry.recording = true;
-  recordingStartMs = now;
-  landedCandidateStartMs = 0;
-  recoveryBeaconActive = false;
-  recordingStoppedAtMs = 0;
-  triggerEventBeep(BEEP_RECORDING_START);
-}
-
-void updateFiveVAutoOff(uint32_t now) {
-  if (!fiveVOffScheduled) return;
-  if ((int32_t)(now - fiveVOffAtMs) < 0) return;
-
-  fiveVOffScheduled = false;
-  if (!telemetry.recording && !dataRecordingArmed) {
-    setFiveVEnabled(false);
-  }
-}
-
-void updateLaunchDetect(uint32_t now) {
-  float accelMagG = sqrtf(
-      telemetry.accelX * telemetry.accelX +
-      telemetry.accelY * telemetry.accelY +
-      telemetry.accelZ * telemetry.accelZ) / 9.80665f;
-
-  bool autoDetectSuppressed = now < manualOverrideUntilMs;
-
-  if (!telemetry.recording) {
-    if (!autoDetectSuppressed && accelMagG >= ACCEL_LAUNCH_THRESHOLD_G) {
-      if (launchCandidateStartMs == 0) {
-        launchCandidateStartMs = now;
-      } else if (now - launchCandidateStartMs >= LAUNCH_SUSTAIN_MS) {
-        startRecording(now);
-      }
-    } else {
-      launchCandidateStartMs = 0;
-    }
-  } else {
-    if (now - recordingStartMs >= MAX_RECORDING_DURATION_MS) {
-      stopRecording(now);
-      sendAlert(Telemetry::ALERT_RECORDING_AUTO_STOPPED, Telemetry::ALERT_WARNING,
-                "auto-stop: max recording duration reached");
-    } else if (!autoDetectSuppressed && now - recordingStartMs >= MIN_RECORDING_BEFORE_LANDING_CHECK_MS) {
-      if (accelMagG >= LANDED_ACCEL_LOW_G && accelMagG <= LANDED_ACCEL_HIGH_G) {
-        if (landedCandidateStartMs == 0) {
-          landedCandidateStartMs = now;
-        } else if (now - landedCandidateStartMs >= LANDED_SUSTAIN_MS) {
-          stopRecording(now);
-          sendAlert(Telemetry::ALERT_RECORDING_AUTO_STOPPED, Telemetry::ALERT_INFO,
-                    "auto-stop: landing detected");
-        }
-      } else {
-        landedCandidateStartMs = 0;
-      }
-    }
-  }
-
-  if (!telemetry.recording && !recoveryBeaconActive && recordingStoppedAtMs != 0 &&
-      (now - recordingStoppedAtMs) >= RECOVERY_BEACON_GRACE_MS) {
-    recoveryBeaconActive = true;
-  }
-}
-
-void updateBuzzerBackgroundPattern() {
-  if (buzzerEventActive) {
-    return;
-  }
-
-  if (recoveryBeaconActive) {
-    buzzerSetPattern(BEEP_RECOVERY, 1, true, false);
-  } else if (anyCriticalSensorFault()) {
-    buzzerSetPattern(BEEP_FAULT, 1, true, false);
-  } else if (telemetry.recording) {
-    buzzerSetPattern(BEEP_HEARTBEAT_RECORDING, 1, true, false);
-  } else {
-    buzzerSetPattern(BEEP_HEARTBEAT_IDLE, 1, true, false);
-  }
-}
-
-
-constexpr uint32_t LIGHT_FLASH_PERIOD_MS = 400;
-constexpr uint32_t LIGHT_FAULT_FLASH_PERIOD_MS = 300;
-constexpr uint32_t GPS_BREATHE_PERIOD_MS = 2400;
-
-bool flashPhaseOn(uint32_t periodMs, uint32_t now) {
-  return (now % periodMs) < (periodMs / 2);
-}
-
-uint32_t breatheColor(uint8_t r, uint8_t g, uint8_t b, uint32_t periodMs, uint32_t now) {
-  float phase = static_cast<float>(now % periodMs) / static_cast<float>(periodMs);
-  float level = 0.5f - 0.5f * cosf(phase * 2.0f * PI);
-  return pixels.Color(
-      static_cast<uint8_t>(r * level),
-      static_cast<uint8_t>(g * level),
-      static_cast<uint8_t>(b * level));
-}
-
-void updateLight1Power(uint32_t now) {
-  uint32_t color;
-  if (!telemetry.fiveVActive) {
-    color = pixels.Color(0, 0, 0);
-  } else if (telemetry.recording) {
-    color = flashPhaseOn(LIGHT_FLASH_PERIOD_MS, now) ? pixels.Color(255, 0, 0) : pixels.Color(0, 0, 0);
-  } else {
-    color = pixels.Color(0, 200, 0);
-  }
-  pixels.setPixelColor(0, color);
-}
-
-void updateLight2GPS(uint32_t now) {
-  uint32_t color;
-  if (!telemetry.gpsOK) {
-    color = pixels.Color(255, 110, 0);
-  } else if (telemetry.gpsFix) {
-    color = breatheColor(0, 70, 255, GPS_BREATHE_PERIOD_MS, now);
-  } else if (telemetry.gpsSatellites > 0) {
-    color = pixels.Color(150, 0, 220);
-  } else {
-    color = pixels.Color(200, 0, 0);
-  }
-  pixels.setPixelColor(1, color);
-}
-
-void updateLight3Recording(uint32_t now) {
-  uint32_t color;
-  if (!telemetry.flashOK) {
-    color = pixels.Color(255, 110, 0);
-  } else if (anyCriticalSensorFault()) {
-    color = flashPhaseOn(LIGHT_FAULT_FLASH_PERIOD_MS, now) ? pixels.Color(255, 110, 0) : pixels.Color(0, 0, 0);
-  } else if (telemetry.recording) {
-    color = flashPhaseOn(LIGHT_FLASH_PERIOD_MS, now) ? pixels.Color(200, 0, 0) : pixels.Color(0, 0, 0);
-  } else {
-    color = pixels.Color(0, 0, 0);
-  }
-  pixels.setPixelColor(2, color);
-}
-
-void updateLight4Link() {
-  uint32_t color = telemetry.loraOK ? pixels.Color(0, 200, 0) : pixels.Color(255, 110, 0);
-  pixels.setPixelColor(3, color);
-}
-
-bool bootAnimationActive = true;
-uint32_t bootAnimationStartMs = 0;
-bool bootOK = false;
-
-void startBootAnimation() {
-  bootOK = telemetry.imuOK && telemetry.loraOK;
-  bootAnimationStartMs = millis();
-  bootAnimationActive = true;
-}
-
-bool updateBootAnimation(uint32_t now) {
-  if (!bootAnimationActive) {
-    return false;
-  }
-
-  uint32_t duration = bootOK ? 500 : 2000;
-  if (now - bootAnimationStartMs >= duration) {
-    bootAnimationActive = false;
-    return false;
-  }
-
-  uint32_t color = bootOK ? pixels.Color(0, 200, 0) : pixels.Color(255, 110, 0);
-  for (uint8_t i = 0; i < NEOPIXEL_COUNT; i++) {
-    pixels.setPixelColor(i, color);
-  }
-  return true;
-}
-
-void updateNeoPixels() {
-  uint32_t now = millis();
-
-  if (!updateBootAnimation(now)) {
-    updateLight1Power(now);
-    updateLight2GPS(now);
-    updateLight3Recording(now);
-    updateLight4Link();
-  }
-
-  pixels.show();
-}
-
-
-float madgwickQ0 = 1.0f, madgwickQ1 = 0.0f, madgwickQ2 = 0.0f, madgwickQ3 = 0.0f;
+// ============================================================== IMU + orientation
+float q0 = 1, q1 = 0, q2 = 0, q3 = 0;
+uint32_t madgwickUpdates = 0;
 constexpr float MADGWICK_BETA = 0.1f;
-uint32_t madgwickUpdateCount = 0;
-constexpr uint32_t MADGWICK_CONVERGED_AFTER_UPDATES = 200;
 
 void madgwickUpdate(float gx, float gy, float gz, float ax, float ay, float az, float dt) {
-  float q0 = madgwickQ0, q1 = madgwickQ1, q2 = madgwickQ2, q3 = madgwickQ3;
-  float recipNorm;
-
   float qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
   float qDot2 = 0.5f * (q0 * gx + q2 * gz - q3 * gy);
   float qDot3 = 0.5f * (q0 * gy - q1 * gz + q3 * gx);
   float qDot4 = 0.5f * (q0 * gz + q1 * gy - q2 * gx);
 
-  if (!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
-    recipNorm = 1.0f / sqrtf(ax * ax + ay * ay + az * az);
-    ax *= recipNorm;
-    ay *= recipNorm;
-    az *= recipNorm;
-
-    float _2q0 = 2.0f * q0, _2q1 = 2.0f * q1, _2q2 = 2.0f * q2, _2q3 = 2.0f * q3;
-    float _4q0 = 4.0f * q0, _4q1 = 4.0f * q1, _4q2 = 4.0f * q2;
-    float _8q1 = 8.0f * q1, _8q2 = 8.0f * q2;
+  float n = ax * ax + ay * ay + az * az;
+  if (n > 0.0f) {
+    float r = 1.0f / sqrtf(n);
+    ax *= r; ay *= r; az *= r;
+    float _2q0 = 2 * q0, _2q1 = 2 * q1, _2q2 = 2 * q2, _2q3 = 2 * q3;
+    float _4q0 = 4 * q0, _4q1 = 4 * q1, _4q2 = 4 * q2, _8q1 = 8 * q1, _8q2 = 8 * q2;
     float q0q0 = q0 * q0, q1q1 = q1 * q1, q2q2 = q2 * q2, q3q3 = q3 * q3;
-
     float s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
-    float s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 +
-               _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
-    float s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 +
-               _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
-    float s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
-
-    recipNorm = 1.0f / sqrtf(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3);
-    s0 *= recipNorm;
-    s1 *= recipNorm;
-    s2 *= recipNorm;
-    s3 *= recipNorm;
-
-    qDot1 -= MADGWICK_BETA * s0;
-    qDot2 -= MADGWICK_BETA * s1;
-    qDot3 -= MADGWICK_BETA * s2;
-    qDot4 -= MADGWICK_BETA * s3;
+    float s1 = _4q1 * q3q3 - _2q3 * ax + 4 * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
+    float s2 = 4 * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
+    float s3 = 4 * q1q1 * q3 - _2q1 * ax + 4 * q2q2 * q3 - _2q2 * ay;
+    float sn = s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3;
+    if (sn > 0.0f) {
+      r = 1.0f / sqrtf(sn);
+      qDot1 -= MADGWICK_BETA * s0 * r;
+      qDot2 -= MADGWICK_BETA * s1 * r;
+      qDot3 -= MADGWICK_BETA * s2 * r;
+      qDot4 -= MADGWICK_BETA * s3 * r;
+    }
   }
-
-  q0 += qDot1 * dt;
-  q1 += qDot2 * dt;
-  q2 += qDot3 * dt;
-  q3 += qDot4 * dt;
-
-  recipNorm = 1.0f / sqrtf(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-  madgwickQ0 = q0 * recipNorm;
-  madgwickQ1 = q1 * recipNorm;
-  madgwickQ2 = q2 * recipNorm;
-  madgwickQ3 = q3 * recipNorm;
-
-  if (madgwickUpdateCount < MADGWICK_CONVERGED_AFTER_UPDATES) {
-    madgwickUpdateCount++;
-  }
+  q0 += qDot1 * dt; q1 += qDot2 * dt; q2 += qDot3 * dt; q3 += qDot4 * dt;
+  float qn = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+  if (!(qn > 1e-6f) || qn != qn) { q0 = 1; q1 = q2 = q3 = 0; return; }  // recover from NaN
+  float r = 1.0f / sqrtf(qn);
+  q0 *= r; q1 *= r; q2 *= r; q3 *= r;
+  if (madgwickUpdates < 200) madgwickUpdates++;
 }
 
-bool madgwickConverged() {
-  return madgwickUpdateCount >= MADGWICK_CONVERGED_AFTER_UPDATES;
-}
-
-
-constexpr float ACCEL_SIGN_X = 1.0f;
-constexpr float ACCEL_SIGN_Y = 1.0f;
-constexpr float ACCEL_SIGN_Z = 1.0f;
-constexpr float GYRO_SIGN_X = 1.0f;
-constexpr float GYRO_SIGN_Y = 1.0f;
-constexpr float GYRO_SIGN_Z = 1.0f;
-
-uint32_t lastIMUUpdateUs = 0;
-
-
-float imuCalibQ0 = 1.0f, imuCalibQ1 = 0.0f, imuCalibQ2 = 0.0f, imuCalibQ3 = 0.0f;
+float cal0 = 1, cal1 = 0, cal2 = 0, cal3 = 0;
 bool imuCalibrated = false;
 
 void calibrateIMUUpright() {
-  imuCalibQ0 = madgwickQ0;
-  imuCalibQ1 = -madgwickQ1;
-  imuCalibQ2 = -madgwickQ2;
-  imuCalibQ3 = -madgwickQ3;
+  cal0 = q0; cal1 = -q1; cal2 = -q2; cal3 = -q3;
   imuCalibrated = true;
 }
 
-void getCalibratedQuaternion(float& w, float& x, float& y, float& z) {
-  if (!imuCalibrated) {
-    w = madgwickQ0;
-    x = madgwickQ1;
-    y = madgwickQ2;
-    z = madgwickQ3;
-    return;
-  }
-
-  w = imuCalibQ0 * madgwickQ0 - imuCalibQ1 * madgwickQ1 - imuCalibQ2 * madgwickQ2 - imuCalibQ3 * madgwickQ3;
-  x = imuCalibQ0 * madgwickQ1 + imuCalibQ1 * madgwickQ0 + imuCalibQ2 * madgwickQ3 - imuCalibQ3 * madgwickQ2;
-  y = imuCalibQ0 * madgwickQ2 - imuCalibQ1 * madgwickQ3 + imuCalibQ2 * madgwickQ0 + imuCalibQ3 * madgwickQ1;
-  z = imuCalibQ0 * madgwickQ3 + imuCalibQ1 * madgwickQ2 - imuCalibQ2 * madgwickQ1 + imuCalibQ3 * madgwickQ0;
+void calibratedQuat(float& w, float& x, float& y, float& z) {
+  if (!imuCalibrated) { w = q0; x = q1; y = q2; z = q3; return; }
+  w = cal0 * q0 - cal1 * q1 - cal2 * q2 - cal3 * q3;
+  x = cal0 * q1 + cal1 * q0 + cal2 * q3 - cal3 * q2;
+  y = cal0 * q2 - cal1 * q3 + cal2 * q0 + cal3 * q1;
+  z = cal0 * q3 + cal1 * q2 - cal2 * q1 + cal3 * q0;
 }
 
-constexpr uint32_t IMU_READ_INTERVAL_MS = 10;
-uint32_t lastIMUReadMs = 0;
-
-void updateIMU() {
-  if (!telemetry.imuOK) {
-    return;
+void initIMU() {
+  checkpoint(CP_SENSOR_INIT);
+  s.imuOK = imu.begin_I2C();
+  if (s.imuOK) {
+    imu.setAccelRange(LSM6DS_ACCEL_RANGE_16_G);
+    imu.setGyroRange(LSM6DS_GYRO_RANGE_2000_DPS);
+    imu.setAccelDataRate(LSM6DS_RATE_104_HZ);
+    imu.setGyroDataRate(LSM6DS_RATE_104_HZ);
   }
-
-  uint32_t nowMs = millis();
-  if (nowMs - lastIMUReadMs < IMU_READ_INTERVAL_MS) {
-    return;
-  }
-  lastIMUReadMs = nowMs;
-
-  sensors_event_t accelEvent;
-  sensors_event_t gyroEvent;
-  lsm6dso.getEvent(&accelEvent, &gyroEvent, nullptr);
-
-  telemetry.accelX = accelEvent.acceleration.x * ACCEL_SIGN_X;
-  telemetry.accelY = accelEvent.acceleration.y * ACCEL_SIGN_Y;
-  telemetry.accelZ = accelEvent.acceleration.z * ACCEL_SIGN_Z;
-
-  telemetry.gyroX = gyroEvent.gyro.x * GYRO_SIGN_X;
-  telemetry.gyroY = gyroEvent.gyro.y * GYRO_SIGN_Y;
-  telemetry.gyroZ = gyroEvent.gyro.z * GYRO_SIGN_Z;
-
-  uint32_t now = micros();
-  float dt = (lastIMUUpdateUs == 0) ? 0.0f : static_cast<float>(now - lastIMUUpdateUs) / 1000000.0f;
-  lastIMUUpdateUs = now;
-
-  if (dt > 0.0f && dt < 0.5f) {
-    madgwickUpdate(
-        telemetry.gyroX, telemetry.gyroY, telemetry.gyroZ,
-        telemetry.accelX, telemetry.accelY, telemetry.accelZ,
-        dt);
-  }
+  logf("# IMU %s", s.imuOK ? "OK" : "NOT FOUND");
 }
 
+uint8_t imuBadReads = 0;
+uint32_t lastImuUs = 0;
 
-uint8_t ms5607Address = 0x76;
+void updateIMU(uint32_t now) {
+  if (!s.imuOK) return;
+  sensors_event_t a, g;
+  imu.getEvent(&a, &g, nullptr);
 
-constexpr uint8_t MS5607_CMD_RESET = 0x1E;
-constexpr uint8_t MS5607_CMD_CONVERT_D1_OSR4096 = 0x48;
-constexpr uint8_t MS5607_CMD_CONVERT_D2_OSR4096 = 0x58;
-constexpr uint8_t MS5607_CMD_ADC_READ = 0x00;
-constexpr uint8_t MS5607_CMD_PROM_READ_BASE = 0xA0;
+  // A failed I2C read comes back as all zeros, which a real accelerometer
+  // never reports. Too many in a row = sensor gone.
+  if (a.acceleration.x == 0.0f && a.acceleration.y == 0.0f && a.acceleration.z == 0.0f) {
+    if (++imuBadReads >= 20) {
+      s.imuOK = false;
+      imuBadReads = 0;
+    }
+    return;
+  }
+  imuBadReads = 0;
+  s.ax = a.acceleration.x; s.ay = a.acceleration.y; s.az = a.acceleration.z;
+  s.gx = g.gyro.x;         s.gy = g.gyro.y;         s.gz = g.gyro.z;
 
-uint16_t ms5607Prom[8] = {0};
+  uint32_t us = micros();
+  float dt = lastImuUs ? (us - lastImuUs) / 1e6f : 0.0f;
+  lastImuUs = us;
+  if (dt > 0.0f && dt < 0.5f) madgwickUpdate(s.gx, s.gy, s.gz, s.ax, s.ay, s.az, dt);
 
-bool ms5607WriteCommand(uint8_t cmd) {
-  Wire.beginTransmission(ms5607Address);
-  Wire.write(cmd);
+  float gyroDps = sqrtf(s.gx * s.gx + s.gy * s.gy + s.gz * s.gz) * 57.29578f;
+  flight.imuSample(now, s.ax, s.ay, s.az, gyroDps);
+}
+
+// ============================================================== barometer (MS5607, non-blocking)
+uint8_t baroAddr = 0x76;
+uint16_t prom[8];
+
+bool baroCmd(uint8_t c) {
+  Wire.beginTransmission(baroAddr);
+  Wire.write(c);
   return Wire.endTransmission() == 0;
 }
 
-bool ms5607ReadU16(uint16_t& value) {
-  if (Wire.requestFrom(ms5607Address, static_cast<uint8_t>(2)) != 2) {
-    return false;
-  }
-  uint16_t high = Wire.read();
-  uint16_t low = Wire.read();
-  value = static_cast<uint16_t>((high << 8) | low);
+bool baroRead(uint8_t n, uint32_t& out) {
+  if (Wire.requestFrom(baroAddr, n) != n) return false;
+  out = 0;
+  for (uint8_t i = 0; i < n; i++) out = (out << 8) | static_cast<uint8_t>(Wire.read());
   return true;
 }
 
-bool ms5607ReadU24(uint32_t& value) {
-  if (Wire.requestFrom(ms5607Address, static_cast<uint8_t>(3)) != 3) {
-    return false;
-  }
-  uint32_t b2 = Wire.read();
-  uint32_t b1 = Wire.read();
-  uint32_t b0 = Wire.read();
-  value = (b2 << 16) | (b1 << 8) | b0;
-  return true;
-}
-
-bool ms5607CheckCRC(const uint16_t* prom) {
-  uint16_t promCopy[8];
-  for (int i = 0; i < 8; i++) {
-    promCopy[i] = prom[i];
-  }
-  uint16_t original = promCopy[7] & 0x000F;
-  promCopy[7] &= 0xFF00;
-
-  uint16_t remainder = 0;
+bool promCrcOk() {
+  uint16_t p[8];
+  memcpy(p, prom, sizeof p);
+  uint16_t original = p[7] & 0x000F;
+  p[7] &= 0xFF00;
+  uint16_t rem = 0;
   for (int i = 0; i < 16; i++) {
-    if (i % 2 == 0) {
-      remainder ^= static_cast<uint16_t>(promCopy[i / 2] >> 8);
-    } else {
-      remainder ^= static_cast<uint16_t>(promCopy[i / 2] & 0x00FF);
-    }
-    for (int bit = 8; bit > 0; bit--) {
-      if (remainder & 0x8000) {
-        remainder = static_cast<uint16_t>((remainder << 1) ^ 0x3000);
-      } else {
-        remainder = static_cast<uint16_t>(remainder << 1);
-      }
-    }
+    rem ^= (i % 2 == 0) ? (p[i / 2] >> 8) : (p[i / 2] & 0x00FF);
+    for (int bit = 8; bit > 0; bit--) rem = (rem & 0x8000) ? (rem << 1) ^ 0x3000 : (rem << 1);
   }
-  remainder = (remainder >> 12) & 0x000F;
-
-  return remainder == original;
+  return ((rem >> 12) & 0x000F) == original;
 }
 
-bool ms5607TryBegin(uint8_t address) {
-  ms5607Address = address;
-
-  if (!ms5607WriteCommand(MS5607_CMD_RESET)) {
-    return false;
-  }
+bool baroTryBegin(uint8_t addr) {
+  baroAddr = addr;
+  if (!baroCmd(0x1E)) return false;  // reset
   delay(5);
-
   for (uint8_t i = 0; i < 8; i++) {
-    if (!ms5607WriteCommand(static_cast<uint8_t>(MS5607_CMD_PROM_READ_BASE + 2 * i))) {
-      return false;
-    }
-    if (!ms5607ReadU16(ms5607Prom[i])) {
-      return false;
-    }
-    rp2040.wdt_reset();
+    uint32_t v;
+    if (!baroCmd(0xA0 + 2 * i) || !baroRead(2, v)) return false;
+    prom[i] = static_cast<uint16_t>(v);
   }
-
-  if (ms5607Prom[0] == 0 || ms5607Prom[0] == 0xFFFF) {
-    return false;
-  }
-
-  return ms5607CheckCRC(ms5607Prom);
+  return prom[0] != 0 && prom[0] != 0xFFFF && promCrcOk();
 }
 
-bool ms5607Begin() {
-  if (ms5607TryBegin(0x76)) {
-    return true;
-  }
-  return ms5607TryBegin(0x77);
+enum class BaroStep : uint8_t { IDLE, WAIT_D1, WAIT_D2 };
+BaroStep baroStep = BaroStep::IDLE;
+uint32_t baroStepMs = 0, baroD1 = 0;
+uint8_t baroFails = 0;
+constexpr uint32_t BARO_PERIOD_MS = 40;   // 25 Hz
+constexpr uint32_t BARO_CONVERT_MS = 10;  // OSR 4096 needs 9.04 ms
+
+void initBaro() {
+  checkpoint(CP_SENSOR_INIT);
+  s.baroOK = baroTryBegin(0x76) || baroTryBegin(0x77);
+  baroStep = BaroStep::IDLE;
+  baroFails = 0;
+  logf("# Barometer %s", s.baroOK ? "OK" : "NOT FOUND");
 }
 
-bool ms5607Read(uint32_t& pressurePa) {
-  uint32_t rawPressure;
-  uint32_t rawTemperature;
-
-  if (!ms5607WriteCommand(MS5607_CMD_CONVERT_D1_OSR4096)) {
-    return false;
-  }
-  delay(10);
-  if (!ms5607WriteCommand(MS5607_CMD_ADC_READ) || !ms5607ReadU24(rawPressure)) {
-    return false;
-  }
-
-  if (!ms5607WriteCommand(MS5607_CMD_CONVERT_D2_OSR4096)) {
-    return false;
-  }
-  delay(10);
-  if (!ms5607WriteCommand(MS5607_CMD_ADC_READ) || !ms5607ReadU24(rawTemperature)) {
-    return false;
-  }
-
-  int64_t dT = static_cast<int64_t>(rawTemperature) - (static_cast<int64_t>(ms5607Prom[5]) << 8);
-  int64_t temp = 2000 + ((dT * ms5607Prom[6]) >> 23);
-
-  int64_t off = (static_cast<int64_t>(ms5607Prom[2]) << 17) +
-                ((static_cast<int64_t>(ms5607Prom[4]) * dT) >> 6);
-  int64_t sens = (static_cast<int64_t>(ms5607Prom[1]) << 16) +
-                 ((static_cast<int64_t>(ms5607Prom[3]) * dT) >> 7);
-
+int32_t baroCompensate(uint32_t d1, uint32_t d2) {
+  int64_t dT = static_cast<int64_t>(d2) - (static_cast<int64_t>(prom[5]) << 8);
+  int64_t temp = 2000 + ((dT * prom[6]) >> 23);
+  int64_t off = (static_cast<int64_t>(prom[2]) << 17) + ((static_cast<int64_t>(prom[4]) * dT) >> 6);
+  int64_t sens = (static_cast<int64_t>(prom[1]) << 16) + ((static_cast<int64_t>(prom[3]) * dT) >> 7);
   if (temp < 2000) {
     int64_t t2 = (dT * dT) >> 31;
     int64_t off2 = (61 * (temp - 2000) * (temp - 2000)) >> 4;
     int64_t sens2 = 2 * (temp - 2000) * (temp - 2000);
-
     if (temp < -1500) {
       off2 += 15 * (temp + 1500) * (temp + 1500);
       sens2 += 8 * (temp + 1500) * (temp + 1500);
     }
-
-    temp -= t2;
     off -= off2;
     sens -= sens2;
   }
-
-  int64_t p = (((static_cast<int64_t>(rawPressure) * sens) >> 21) - off) >> 15;
-
-  pressurePa = static_cast<uint32_t>(p);
-  return true;
+  return static_cast<int32_t>((((static_cast<int64_t>(d1) * sens) >> 21) - off) >> 15);
 }
 
-constexpr float METERS_TO_FEET = 3.28084f;
-
-
-float baroZeroPressurePa = 0.0f;
-bool baroZeroCaptured = false;
-
-void calibrateBarometerZero(uint32_t currentPressurePa) {
-  baroZeroPressurePa = static_cast<float>(currentPressurePa);
-  baroZeroCaptured = true;
+void baroFailed() {
+  baroStep = BaroStep::IDLE;
+  if (++baroFails >= 10) s.baroOK = false;
 }
 
-constexpr uint32_t BARO_READ_INTERVAL_MS = 50;
-uint32_t lastBaroReadMs = 0;
-
-void updateBarometer() {
-  if (!fiveVEnabled) {
-    return;
+void onPressure(uint32_t now, uint32_t pa) {
+  s.pressurePa = pa;
+  if (s.groundPa <= 0.0f) {
+    s.groundPa = static_cast<float>(pa);
+    flight.resetBaro();
+  } else if (flight.phase() == T::PHASE_ARMED) {
+    s.groundPa += (static_cast<float>(pa) - s.groundPa) * 0.005f;  // absorb slow drift on the pad
   }
-
-  uint32_t now = millis();
-  if (now - lastBaroReadMs < BARO_READ_INTERVAL_MS) {
-    return;
-  }
-  lastBaroReadMs = now;
-
-  uint32_t pressurePa;
-
-  if (!ms5607Read(pressurePa)) {
-    telemetry.baroOK = false;
-    return;
-  }
-
-  telemetry.baroOK = true;
-  telemetry.baroPressure = pressurePa;
-
-  if (!baroZeroCaptured) {
-    calibrateBarometerZero(pressurePa);
-  }
-
-  float altitudeAglM =
-      44330.0f * (1.0f - powf(static_cast<float>(pressurePa) / baroZeroPressurePa, 1.0f / 5.255f));
-
-  telemetry.baroAltitude = altitudeAglM * METERS_TO_FEET;
+  float alt = 44330.0f * (1.0f - powf(static_cast<float>(pa) / s.groundPa, 0.190295f));
+  if (alt == alt) flight.baroSample(now, alt);
 }
 
-
-constexpr uint32_t POWER_READ_INTERVAL_MS = 500;
-uint32_t lastPowerReadMs = 0;
-
-void updatePower() {
-  telemetry.fiveVActive = fiveVEnabled;
-
-  if (!telemetry.fuelGaugeOK) {
-    return;
-  }
-
-  uint32_t now = millis();
-  if (now - lastPowerReadMs < POWER_READ_INTERVAL_MS) {
-    return;
-  }
-  lastPowerReadMs = now;
-
-  telemetry.batteryMV = static_cast<uint16_t>(maxlipo.cellVoltage() * 1000.0f);
-}
-
-
-constexpr uint8_t EEPROM_I2C_ADDR = 0x50;
-constexpr uint32_t EEPROM_SIZE_BYTES = 65536;
-constexpr uint8_t EEPROM_PAGE_SIZE = 128;
-constexpr uint32_t EEPROM_DATA_START = 16;
-constexpr uint16_t EEPROM_HEADER_MAGIC = 0xF109;
-
-uint32_t eepromWriteOffset = EEPROM_DATA_START;
-
-bool eepromWriteBytes(uint32_t address, const uint8_t* data, uint8_t length) {
-  Wire.beginTransmission(EEPROM_I2C_ADDR);
-  Wire.write(static_cast<uint8_t>((address >> 8) & 0xFF));
-  Wire.write(static_cast<uint8_t>(address & 0xFF));
-  for (uint8_t i = 0; i < length; i++) {
-    Wire.write(data[i]);
-  }
-  if (Wire.endTransmission() != 0) {
-    return false;
-  }
-  delay(5);
-  return true;
-}
-
-bool eepromReadBytes(uint32_t address, uint8_t* data, uint8_t length) {
-  Wire.beginTransmission(EEPROM_I2C_ADDR);
-  Wire.write(static_cast<uint8_t>((address >> 8) & 0xFF));
-  Wire.write(static_cast<uint8_t>(address & 0xFF));
-  if (Wire.endTransmission(false) != 0) {
-    return false;
-  }
-  if (Wire.requestFrom(EEPROM_I2C_ADDR, length) != length) {
-    return false;
-  }
-  for (uint8_t i = 0; i < length; i++) {
-    data[i] = Wire.read();
-  }
-  return true;
-}
-
-constexpr uint32_t EEPROM_HEADER_SLOT_SIZE = 8;
-constexpr uint32_t EEPROM_HEADER_SLOT_A = 0;
-constexpr uint32_t EEPROM_HEADER_SLOT_B = EEPROM_HEADER_SLOT_SIZE;
-
-bool eepromHeaderNextSlotIsB = false;
-
-bool eepromReadHeaderSlot(uint32_t slotAddr, uint32_t& offsetOut) {
-  uint8_t raw[EEPROM_HEADER_SLOT_SIZE];
-  if (!eepromReadBytes(slotAddr, raw, sizeof(raw))) {
-    return false;
-  }
-
-  uint16_t magic = static_cast<uint16_t>((raw[0] << 8) | raw[1]);
-  if (magic != EEPROM_HEADER_MAGIC) {
-    return false;
-  }
-
-  uint16_t storedCrc = static_cast<uint16_t>((raw[6] << 8) | raw[7]);
-  if (Telemetry::crc16(raw, 6) != storedCrc) {
-    return false;
-  }
-
-  uint32_t offset =
-      (static_cast<uint32_t>(raw[2]) << 24) |
-      (static_cast<uint32_t>(raw[3]) << 16) |
-      (static_cast<uint32_t>(raw[4]) << 8) |
-      static_cast<uint32_t>(raw[5]);
-  if (offset < EEPROM_DATA_START || offset >= EEPROM_SIZE_BYTES) {
-    return false;
-  }
-
-  offsetOut = offset;
-  return true;
-}
-
-bool eepromWriteHeaderSlot(uint32_t slotAddr, uint32_t offset) {
-  uint8_t raw[EEPROM_HEADER_SLOT_SIZE] = {
-      static_cast<uint8_t>((EEPROM_HEADER_MAGIC >> 8) & 0xFF),
-      static_cast<uint8_t>(EEPROM_HEADER_MAGIC & 0xFF),
-      static_cast<uint8_t>((offset >> 24) & 0xFF),
-      static_cast<uint8_t>((offset >> 16) & 0xFF),
-      static_cast<uint8_t>((offset >> 8) & 0xFF),
-      static_cast<uint8_t>(offset & 0xFF),
-      0,
-      0,
-  };
-  uint16_t crc = Telemetry::crc16(raw, 6);
-  raw[6] = static_cast<uint8_t>((crc >> 8) & 0xFF);
-  raw[7] = static_cast<uint8_t>(crc & 0xFF);
-  setCheckpoint(CP_FLASH_HEADER_WRITE);
-  return eepromWriteBytes(slotAddr, raw, sizeof(raw));
-}
-
-bool eepromWriteHeader(uint32_t offset) {
-  uint32_t slotAddr = eepromHeaderNextSlotIsB ? EEPROM_HEADER_SLOT_B : EEPROM_HEADER_SLOT_A;
-  bool ok = eepromWriteHeaderSlot(slotAddr, offset);
-  if (ok) {
-    eepromHeaderNextSlotIsB = !eepromHeaderNextSlotIsB;
-  }
-  return ok;
-}
-
-bool eepromBegin() {
-  uint32_t offsetA = 0;
-  uint32_t offsetB = 0;
-  bool validA = eepromReadHeaderSlot(EEPROM_HEADER_SLOT_A, offsetA);
-  bool validB = eepromReadHeaderSlot(EEPROM_HEADER_SLOT_B, offsetB);
-
-  if (validA && validB) {
-    if (offsetA >= offsetB) {
-      eepromWriteOffset = offsetA;
-      eepromHeaderNextSlotIsB = true;
-    } else {
-      eepromWriteOffset = offsetB;
-      eepromHeaderNextSlotIsB = false;
-    }
-    return true;
-  }
-
-  if (validA || validB) {
-    if (validA) {
-      eepromWriteOffset = offsetA;
-      eepromHeaderNextSlotIsB = true;
-    } else {
-      eepromWriteOffset = offsetB;
-      eepromHeaderNextSlotIsB = false;
-    }
-    return true;
-  }
-
-  eepromWriteOffset = EEPROM_DATA_START;
-  eepromHeaderNextSlotIsB = false;
-  return eepromWriteHeaderSlot(EEPROM_HEADER_SLOT_A, eepromWriteOffset);
-}
-
-void eepromClearLog() {
-  eepromWriteOffset = EEPROM_DATA_START;
-  eepromWriteHeaderSlot(EEPROM_HEADER_SLOT_A, eepromWriteOffset);
-  eepromWriteHeaderSlot(EEPROM_HEADER_SLOT_B, eepromWriteOffset);
-  eepromHeaderNextSlotIsB = true;
-}
-
-void printRawPacket(const uint8_t* buffer, size_t length);
-
-void dumpFlashToSerial(uint32_t startOffset = EEPROM_DATA_START) {
-  if (!telemetry.flashOK) {
-    Serial.println("# No EEPROM detected - nothing to dump.");
-    return;
-  }
-
-  if (startOffset < EEPROM_DATA_START || startOffset > eepromWriteOffset) {
-    Serial.print("# Invalid DUMP offset ");
-    Serial.print(startOffset);
-    Serial.print(" - valid range is ");
-    Serial.print(EEPROM_DATA_START);
-    Serial.print(" to ");
-    Serial.println(eepromWriteOffset);
-    return;
-  }
-
-  Serial.println("# FLASH DUMP START");
-
-  uint32_t pos = startOffset;
-  uint32_t limit = eepromWriteOffset;
-  uint32_t packetsFound = 0;
-  uint8_t header[4];
-  uint8_t packet[Telemetry::FAST_PACKET_SIZE];
-
-  while (pos + 4 <= limit) {
-    if (!eepromReadBytes(pos, header, 4)) {
-      Serial.println("# READ ERROR, aborting dump");
+void updateBaro(uint32_t now) {
+  if (!s.baroOK) return;
+  uint32_t v;
+  switch (baroStep) {
+    case BaroStep::IDLE:
+      if (now - baroStepMs < BARO_PERIOD_MS) return;
+      if (!baroCmd(0x48)) return baroFailed();  // convert D1 (pressure)
+      baroStepMs = now;
+      baroStep = BaroStep::WAIT_D1;
+      break;
+    case BaroStep::WAIT_D1:
+      if (now - baroStepMs < BARO_CONVERT_MS) return;
+      if (!baroCmd(0x00) || !baroRead(3, v)) return baroFailed();
+      baroD1 = v;
+      if (!baroCmd(0x58)) return baroFailed();  // convert D2 (temperature)
+      baroStepMs = now;
+      baroStep = BaroStep::WAIT_D2;
+      break;
+    case BaroStep::WAIT_D2: {
+      if (now - baroStepMs < BARO_CONVERT_MS) return;
+      if (!baroCmd(0x00) || !baroRead(3, v)) return baroFailed();
+      baroStep = BaroStep::IDLE;
+      int32_t pa = baroCompensate(baroD1, v);
+      if (pa < 1000 || pa > 120000) return baroFailed();
+      baroFails = 0;
+      onPressure(now, static_cast<uint32_t>(pa));
       break;
     }
-    if (header[0] != Telemetry::MAGIC_0 || header[1] != Telemetry::MAGIC_1) {
-      Serial.print("# Lost sync at offset ");
-      Serial.println(pos);
-      break;
-    }
-
-    size_t packetLength;
-    switch (header[3]) {
-      case Telemetry::PACKET_FAST:        packetLength = Telemetry::FAST_PACKET_SIZE; break;
-      case Telemetry::PACKET_STATUS:      packetLength = Telemetry::STATUS_PACKET_SIZE; break;
-      case Telemetry::PACKET_ORIENTATION: packetLength = Telemetry::ORIENTATION_PACKET_SIZE; break;
-      default:
-        Serial.print("# Unknown packet type at offset ");
-        Serial.println(pos);
-        packetLength = 0;
-        break;
-    }
-
-    if (packetLength == 0 || pos + packetLength > limit) {
-      break;
-    }
-
-    memcpy(packet, header, 4);
-    if (packetLength > 4 &&
-        !eepromReadBytes(pos + 4, packet + 4, static_cast<uint8_t>(packetLength - 4))) {
-      Serial.println("# READ ERROR, aborting dump");
-      break;
-    }
-
-    printRawPacket(packet, packetLength);
-    rp2040.wdt_reset();
-    pos += packetLength;
-    packetsFound++;
-  }
-
-  Serial.print("# FLASH DUMP END - ");
-  Serial.print(packetsFound);
-  Serial.println(" packets");
-}
-
-void logPacketToFlash(const uint8_t* buffer, size_t length) {
-  if (!telemetry.flashOK || !telemetry.recording) {
-    return;
-  }
-
-  setCheckpoint(CP_FLASH_DATA_WRITE);
-
-  size_t written = 0;
-  while (written < length) {
-    uint32_t pageOffset = eepromWriteOffset % EEPROM_PAGE_SIZE;
-    size_t remaining = length - written;
-    size_t roomInPage = EEPROM_PAGE_SIZE - pageOffset;
-    uint8_t chunk = static_cast<uint8_t>(remaining < roomInPage ? remaining : roomInPage);
-
-    if (eepromWriteOffset + chunk > EEPROM_SIZE_BYTES) {
-      eepromWriteOffset = EEPROM_DATA_START;
-      continue;
-    }
-
-    if (!eepromWriteBytes(eepromWriteOffset, buffer + written, chunk)) {
-      telemetry.flashErrors++;
-      return;
-    }
-
-    eepromWriteOffset += chunk;
-    written += chunk;
-    telemetry.flashBytesWritten += chunk;
-  }
-
-  eepromWriteHeader(eepromWriteOffset);
-}
-
-void updateFlash() {
-  if (!telemetry.flashOK) {
-    telemetry.flashPercent = 0;
-    return;
-  }
-
-  uint32_t capacity = EEPROM_SIZE_BYTES - EEPROM_DATA_START;
-  uint32_t bytesUsed = eepromWriteOffset - EEPROM_DATA_START;
-  uint32_t percent = (bytesUsed * 100UL) / capacity;
-  telemetry.flashPercent = static_cast<uint16_t>(percent > 100 ? 100 : percent);
-
-  if (telemetry.recording && telemetry.flashPercent >= 99) {
-    stopRecording(millis());
-    Serial.println(
-        "Flash at 99% - recording auto-stopped to avoid overwriting data. "
-        "Send CLEAR then START to record again.");
   }
 }
 
-
-void updateLoRa() {
-  telemetry.loraRSSI = -127;
-  telemetry.loraSNR = 0;
-}
-
-
-uint8_t buildStatusFlags() {
-  uint8_t flags = 0;
-
-  if (telemetry.recording) {
-    flags |= Telemetry::STATUS_RECORDING;
-  }
-  if (telemetry.fiveVActive) {
-    flags |= Telemetry::STATUS_5V_ACTIVE;
-  }
-  if (telemetry.gpsFix) {
-    flags |= Telemetry::STATUS_GPS_FIX;
-  }
-  if (telemetry.gpsOK) {
-    flags |= Telemetry::STATUS_GPS_OK;
-  }
-  if (telemetry.baroOK) {
-    flags |= Telemetry::STATUS_BARO_OK;
-  }
-  if (telemetry.imuOK) {
-    flags |= Telemetry::STATUS_IMU_OK;
-  }
-  if (telemetry.flashOK) {
-    flags |= Telemetry::STATUS_FLASH_OK;
-  }
-  if (telemetry.loraOK) {
-    flags |= Telemetry::STATUS_LORA_OK;
-  }
-
-  return flags;
-}
-
-
-void printRawPacket(const uint8_t* buffer, size_t length) {
-  constexpr size_t MAX_LINE = 800;
-  char line[MAX_LINE];
-  static const char hexDigits[] = "0123456789ABCDEF";
-
-  size_t safeLength = length < (MAX_LINE - 1) / 3 ? length : (MAX_LINE - 1) / 3;
-  size_t pos = 0;
-  for (size_t i = 0; i < safeLength; i++) {
-    line[pos++] = hexDigits[(buffer[i] >> 4) & 0x0F];
-    line[pos++] = hexDigits[buffer[i] & 0x0F];
-    line[pos++] = ' ';
-  }
-  line[pos++] = '\n';
-  Serial.write(line, pos);
-}
-
-
-bool radioSend(const uint8_t* buffer, size_t length) {
-  if (!telemetry.loraOK) {
-    return false;
-  }
-
-  if (rf95.mode() == RHGenericDriver::RHModeTx) {
-    return false;
-  }
-
-  setCheckpoint(CP_RADIO_SEND);
-  return rf95.send(buffer, length);
-}
-
-void sendAck(uint16_t ackedSequence, uint8_t ackedCommand, Telemetry::AckResult result) {
-  Telemetry::AckData data;
-  data.acked_sequence = ackedSequence;
-  data.acked_command = ackedCommand;
-  data.result = static_cast<uint8_t>(result);
-
-  uint8_t buffer[Telemetry::ACK_PACKET_SIZE];
-  size_t length = Telemetry::serializeAck(data, ackSequence, buffer);
-
-  if (verboseRawPackets) printRawPacket(buffer, length);
-  radioSend(buffer, length);
-  ackSequence++;
-}
-
-void sendAlert(Telemetry::AlertCode code, Telemetry::AlertSeverity severity, const char* message) {
-  Telemetry::AlertData data;
-  data.code = static_cast<uint8_t>(code);
-  data.severity = static_cast<uint8_t>(severity);
-  memset(data.message, 0, sizeof(data.message));
-  strncpy(data.message, message, sizeof(data.message) - 1);
-
-  uint8_t buffer[Telemetry::ALERT_PACKET_SIZE];
-  size_t length = Telemetry::serializeAlert(data, alertSequence, millis(), buffer);
-
-  if (verboseRawPackets) printRawPacket(buffer, length);
-  radioSend(buffer, length);
-  alertSequence++;
-
-  Serial.print("ALERT: ");
-  Serial.println(message);
-}
-
-
-Telemetry::FastData buildFastData() {
-  Telemetry::FastData data;
-
-  data.latitude_e6 = static_cast<int32_t>(telemetry.latitude * 1000000.0);
-  data.longitude_e6 = static_cast<int32_t>(telemetry.longitude * 1000000.0);
-
-  data.altitude_cm = static_cast<int16_t>(telemetry.baroAltitude * 30.48);
-
-  data.accel_x_mg = static_cast<int16_t>(
-      telemetry.accelX / 9.80665 * 1000.0);
-  data.accel_y_mg = static_cast<int16_t>(
-      telemetry.accelY / 9.80665 * 1000.0);
-  data.accel_z_mg = static_cast<int16_t>(
-      telemetry.accelZ / 9.80665 * 1000.0);
-
-  data.gyro_x_cdeg = static_cast<int16_t>(
-      telemetry.gyroX * 57.2957795 * 100.0);
-  data.gyro_y_cdeg = static_cast<int16_t>(
-      telemetry.gyroY * 57.2957795 * 100.0);
-  data.gyro_z_cdeg = static_cast<int16_t>(
-      telemetry.gyroZ * 57.2957795 * 100.0);
-
-  data.pressure_pa = telemetry.baroPressure;
-  data.status = buildStatusFlags();
-  data.gps_satellites = telemetry.gpsSatellites;
-
-  return data;
-}
-
-bool sendFastPacket() {
-  Telemetry::FastData data = buildFastData();
-
-  size_t length = Telemetry::serializeFast(
-      data,
-      fastSequence,
-      millis(),
-      packetBuffer);
-
-  if (verboseRawPackets) printRawPacket(packetBuffer, length);
-  bool sent = radioSend(packetBuffer, length);
-  fastSequence++;
-  return sent;
-}
-
-
-constexpr uint32_t FLASH_FAST_LOG_INTERVAL_MS = 100;
-uint16_t flashFastSequence = 0;
-
-void logFastSampleToFlash() {
-  if (!telemetry.flashOK || !telemetry.recording) {
-    return;
-  }
-
-  Telemetry::FastData data = buildFastData();
-
-  uint8_t buffer[Telemetry::FAST_PACKET_SIZE];
-  size_t length = Telemetry::serializeFast(data, flashFastSequence, millis(), buffer);
-
-  logPacketToFlash(buffer, length);
-  flashFastSequence++;
-}
-
-
-bool sendStatusPacket() {
-  Telemetry::StatusData data;
-
-  data.battery_mv = telemetry.batteryMV;
-  data.flash_percent = telemetry.flashPercent;
-  data.lora_rssi = telemetry.loraRSSI;
-  data.lora_snr = telemetry.loraSNR;
-  data.gps_satellites = telemetry.gpsSatellites;
-  data.status = buildStatusFlags();
-  data.flash_bytes_written = telemetry.flashBytesWritten;
-  data.flash_errors = telemetry.flashErrors;
-  data.gps_unix_time = telemetry.gpsUnixTime;
-
-  size_t length = Telemetry::serializeStatus(
-      data,
-      statusSequence,
-      millis(),
-      packetBuffer);
-
-  if (verboseRawPackets) printRawPacket(packetBuffer, length);
-  bool sent = radioSend(packetBuffer, length);
-  logPacketToFlash(packetBuffer, length);
-  statusSequence++;
-  return sent;
-}
-
-
-bool sendOrientationPacket() {
-  if (!telemetry.imuOK) {
-    return true;
-  }
-
-  float qw, qx, qy, qz;
-  getCalibratedQuaternion(qw, qx, qy, qz);
-
-  Telemetry::OrientationData data;
-  data.quat_w = static_cast<int16_t>(constrain(qw * 10000.0f, -32767.0f, 32767.0f));
-  data.quat_x = static_cast<int16_t>(constrain(qx * 10000.0f, -32767.0f, 32767.0f));
-  data.quat_y = static_cast<int16_t>(constrain(qy * 10000.0f, -32767.0f, 32767.0f));
-  data.quat_z = static_cast<int16_t>(constrain(qz * 10000.0f, -32767.0f, 32767.0f));
-
-  uint8_t converged = madgwickConverged() ? 3 : 0;
-  data.calibration = static_cast<uint8_t>((converged & 0x03) << 6);
-  data.reserved = 0;
-
-  size_t length = Telemetry::serializeOrientation(
-      data,
-      orientationSequence,
-      millis(),
-      packetBuffer);
-
-  if (verboseRawPackets) printRawPacket(packetBuffer, length);
-  bool sent = radioSend(packetBuffer, length);
-  logPacketToFlash(packetBuffer, length);
-  orientationSequence++;
-  return sent;
-}
-
-
-void initIMU() {
-  if (!lsm6dso.begin_I2C()) {
-    Serial.println("ERROR: LSM6DSO not detected!");
-    telemetry.imuOK = false;
-  } else {
-    Serial.println("LSM6DSO OK");
-    telemetry.imuOK = true;
-    lsm6dso.setAccelRange(LSM6DS_ACCEL_RANGE_16_G);
-    lsm6dso.setGyroRange(LSM6DS_GYRO_RANGE_2000_DPS);
-    lsm6dso.setAccelDataRate(LSM6DS_RATE_104_HZ);
-    lsm6dso.setGyroDataRate(LSM6DS_RATE_104_HZ);
-  }
-}
+// ============================================================== power
+uint32_t lastPowerMs = 0;
 
 void initFuelGauge() {
-  if (!maxlipo.begin(&Wire)) {
-    Serial.println("ERROR: MAX17048 fuel gauge not detected!");
-    telemetry.fuelGaugeOK = false;
-  } else {
-    Serial.println("MAX17048 fuel gauge OK");
-    telemetry.fuelGaugeOK = true;
-  }
+  checkpoint(CP_SENSOR_INIT);
+  s.fuelGaugeOK = fuelGauge.begin(&Wire);
+  logf("# Fuel gauge %s", s.fuelGaugeOK ? "OK" : "NOT FOUND");
 }
 
-void initBarometer() {
-  if (!ms5607Begin()) {
-    Serial.println("ERROR: MS5607 barometer not detected at 0x76 or 0x77!");
-    telemetry.baroOK = false;
-  } else {
-    Serial.print("MS5607 barometer OK @ 0x");
-    Serial.println(ms5607Address, HEX);
-    telemetry.baroOK = true;
-  }
+void updatePower(uint32_t now) {
+  if (!s.fuelGaugeOK || now - lastPowerMs < 2000) return;
+  lastPowerMs = now;
+  float v = fuelGauge.cellVoltage();
+  if (v > 0.0f && v < 6.0f) s.batteryMV = static_cast<uint16_t>(v * 1000.0f);
 }
 
-void initSensorBoardDevices() {
+uint32_t sensorRetryMs = 0;
+uint8_t sensorRetriesLeft = 3;
+
+void initSensorBoard() {
   initIMU();
   rp2040.wdt_reset();
-  initBarometer();
+  initBaro();
+  rp2040.wdt_reset();
+  sensorRetriesLeft = 3;
 }
 
-constexpr uint32_t SENSOR_RETRY_INTERVAL_MS = 3000;
-constexpr uint8_t SENSOR_RETRY_MAX_ATTEMPTS = 3;
-uint32_t lastSensorRetryMs = 0;
-uint8_t sensorRetryAttemptsLeft = SENSOR_RETRY_MAX_ATTEMPTS;
+uint32_t dvrReadyAtMs = 0;
+uint32_t fiveVOffAtMs = 0;
 
-void retryFailedSensorBoardDevices(uint32_t now) {
-  if (!fiveVEnabled || sensorRetryAttemptsLeft == 0) {
+void setFiveV(bool on, uint32_t now) {
+  if (on && s.fiveV) {          // already on: just re-probe anything missing
+    if (!s.imuOK) initIMU();
+    if (!s.baroOK) initBaro();
     return;
   }
-  if (telemetry.imuOK && telemetry.baroOK) {
-    return;
-  }
-  if (now - lastSensorRetryMs < SENSOR_RETRY_INTERVAL_MS) {
-    return;
-  }
-  lastSensorRetryMs = now;
-  sensorRetryAttemptsLeft--;
-  setCheckpoint(CP_SENSOR_RETRY);
-  if (!telemetry.imuOK) {
-    initIMU();
-    rp2040.wdt_reset();
-  }
-  if (!telemetry.baroOK) {
-    initBarometer();
-    rp2040.wdt_reset();
-  }
-
-  if (sensorRetryAttemptsLeft == 0 && (!telemetry.imuOK || !telemetry.baroOK)) {
-    char msg[Telemetry::ALERT_MESSAGE_LEN];
-    snprintf(msg, sizeof(msg), "sensor fault: imu=%d baro=%d",
-             telemetry.imuOK ? 1 : 0, telemetry.baroOK ? 1 : 0);
-    sendAlert(Telemetry::ALERT_SENSOR_FAULT, Telemetry::ALERT_CRITICAL, msg);
-  }
-}
-
-void checkI2cBusRecovery() {
-  if (!Wire.getTimeoutFlag()) {
-    return;
-  }
-  Wire.clearTimeoutFlag();
-  sendAlert(Telemetry::ALERT_I2C_BUS_RECOVERED, Telemetry::ALERT_WARNING,
-            "I2C bus hang auto-recovered");
-}
-
-void setFiveVEnabled(bool enabled) {
-  fiveVEnabled = enabled;
-  digitalWrite(FIVE_V_SWITCH_PIN, enabled ? HIGH : LOW);
-
-  if (enabled) {
-    fiveVOffScheduled = false;
-
+  s.fiveV = on;
+  digitalWrite(PIN_5V_EN, on ? HIGH : LOW);
+  fiveVOffAtMs = 0;
+  if (on) {
     delay(20);
-    setCheckpoint(CP_FIVE_V_ENABLE);
-    initSensorBoardDevices();
+    initSensorBoard();
+    dvrReadyAtMs = now + DVR_BOOT_MS;
+  } else {
+    s.imuOK = false;
+    s.baroOK = false;
+    dvrRecording = false;       // camera lost power
+    dvrWanted = false;
+  }
+}
+
+void retrySensors(uint32_t now) {
+  if (!s.fiveV || sensorRetriesLeft == 0 || (s.imuOK && s.baroOK)) return;
+  if (now - sensorRetryMs < 3000) return;
+  sensorRetryMs = now;
+  sensorRetriesLeft--;
+  if (!s.imuOK) initIMU();
+  rp2040.wdt_reset();
+  if (!s.baroOK) initBaro();
+  rp2040.wdt_reset();
+}
+
+// ============================================================== EEPROM flight log (24LC512)
+// [0..15] two header slots holding the write offset (alternating, CRC'd)
+// [16 .. LOG_END) packets, back to back
+// [LOG_END .. 64K) flight-state record, so a brownout mid-flight can resume
+constexpr uint8_t  EE_ADDR       = 0x50;
+constexpr uint32_t EE_SIZE       = 65536;
+constexpr uint8_t  EE_PAGE       = 128;
+constexpr uint32_t LOG_START     = 16;
+constexpr uint32_t LOG_END       = EE_SIZE - 16;
+constexpr uint32_t STATE_ADDR    = LOG_END;
+constexpr uint16_t HEADER_MAGIC  = 0xF109;
+constexpr uint16_t STATE_MAGIC   = 0xF1A7;
+
+uint32_t logOffset = LOG_START;
+bool headerNextB = false, headerDirty = false;
+uint32_t headerWrittenMs = 0;
+
+bool eeWrite(uint32_t addr, const uint8_t* data, uint8_t len) {
+  checkpoint(CP_LOG_WRITE);
+  Wire.beginTransmission(EE_ADDR);
+  Wire.write(static_cast<uint8_t>(addr >> 8));
+  Wire.write(static_cast<uint8_t>(addr));
+  Wire.write(data, len);
+  if (Wire.endTransmission() != 0) return false;
+  delay(5);  // page write cycle (sleeps)
+  return true;
+}
+
+bool eeRead(uint32_t addr, uint8_t* data, uint8_t len) {
+  Wire.beginTransmission(EE_ADDR);
+  Wire.write(static_cast<uint8_t>(addr >> 8));
+  Wire.write(static_cast<uint8_t>(addr));
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(EE_ADDR, len) != len) return false;
+  for (uint8_t i = 0; i < len; i++) data[i] = Wire.read();
+  return true;
+}
+
+bool readHeaderSlot(uint32_t slot, uint32_t& off) {
+  uint8_t r[8];
+  if (!eeRead(slot, r, 8)) return false;
+  if (((r[0] << 8) | r[1]) != HEADER_MAGIC) return false;
+  if (T::crc16(r, 6) != ((r[6] << 8) | r[7])) return false;
+  uint32_t o = (static_cast<uint32_t>(r[2]) << 24) | (static_cast<uint32_t>(r[3]) << 16) |
+               (static_cast<uint32_t>(r[4]) << 8) | r[5];
+  if (o < LOG_START || o > LOG_END) return false;
+  off = o;
+  return true;
+}
+
+bool writeHeaderSlot(uint32_t slot, uint32_t off) {
+  uint8_t r[8] = {HEADER_MAGIC >> 8, HEADER_MAGIC & 0xFF,
+                  static_cast<uint8_t>(off >> 24), static_cast<uint8_t>(off >> 16),
+                  static_cast<uint8_t>(off >> 8), static_cast<uint8_t>(off), 0, 0};
+  uint16_t c = T::crc16(r, 6);
+  r[6] = c >> 8;
+  r[7] = c & 0xFF;
+  return eeWrite(slot, r, 8);
+}
+
+void flushHeader(uint32_t now) {
+  if (!s.flashOK || !headerDirty) return;
+  if (writeHeaderSlot(headerNextB ? 8 : 0, logOffset)) {
+    headerNextB = !headerNextB;
+    headerDirty = false;
+  }
+  headerWrittenMs = now;
+}
+
+// The header is only written once a second, so after a reset walk forward
+// over any valid packets written since. Stops at the 0xFF terminator written
+// after each packet, a bad CRC, or a timestamp jump (old data from a previous log).
+uint32_t recoverLogEnd(uint32_t off) {
+  uint8_t pkt[T::MAX_PACKET_SIZE];
+  uint32_t lastTs = 0;
+  bool first = true;
+  for (int n = 0; n < 400 && off + 6 <= LOG_END; n++) {
+    if (!eeRead(off, pkt, 4)) break;
+    size_t len = T::packetSize(pkt[3]);
+    if (pkt[0] != T::MAGIC_0 || pkt[1] != T::MAGIC_1 || pkt[2] != T::PROTOCOL_VERSION) break;
+    if (len < 12 || off + len > LOG_END) break;
+    if (!eeRead(off + 4, pkt + 4, static_cast<uint8_t>(len - 4)) || !T::validPacket(pkt, len)) break;
+    uint32_t ts = T::readU32(pkt, 6);
+    if (!first && (ts < lastTs || ts - lastTs > 6000)) break;
+    first = false;
+    lastTs = ts;
+    off += len;
+  }
+  return off;
+}
+
+bool logBegin() {
+  uint32_t a = 0, b = 0;
+  bool va = readHeaderSlot(0, a), vb = readHeaderSlot(8, b);
+  if (va || vb) {
+    bool useA = va && (!vb || a >= b);
+    logOffset = useA ? a : b;
+    headerNextB = useA;
+    uint32_t recovered = recoverLogEnd(logOffset);
+    if (recovered != logOffset) {
+      logf("# Log: recovered %lu bytes written after the last header save", (unsigned long)(recovered - logOffset));
+      logOffset = recovered;
+      headerDirty = true;
+    }
+    return true;
+  }
+  // Blank chip (or no chip): try to initialise
+  logOffset = LOG_START;
+  headerNextB = false;
+  const uint8_t term[2] = {0xFF, 0xFF};
+  return writeHeaderSlot(0, LOG_START) && eeWrite(LOG_START, term, 2);
+}
+
+void clearLog() {
+  logOffset = LOG_START;
+  writeHeaderSlot(0, LOG_START);
+  writeHeaderSlot(8, LOG_START);
+  const uint8_t term[2] = {0xFF, 0xFF};
+  eeWrite(LOG_START, term, 2);
+  headerNextB = true;
+  headerDirty = false;
+  s.flashBytes = 0;
+  s.logFull = false;
+}
+
+void stopLogging(uint32_t now);
+
+void logPacket(const uint8_t* buf, size_t len, uint32_t now) {
+  if (!s.flashOK || !s.recording) return;
+  if (logOffset + len > LOG_END) {
+    s.logFull = true;
+    stopLogging(now);
+    return;
+  }
+  size_t done = 0;
+  while (done < len) {
+    uint32_t room = EE_PAGE - (logOffset % EE_PAGE);
+    size_t chunk = len - done < room ? len - done : room;
+    uint8_t tmp[EE_PAGE];
+    memcpy(tmp, buf + done, chunk);
+    size_t wlen = chunk;
+    // Append a 0xFF 0xFF terminator in the same page write (free) so a
+    // post-reset scan knows exactly where this log ends.
+    if (done + chunk == len && room - chunk >= 2 && logOffset + chunk + 2 <= LOG_END) {
+      tmp[wlen++] = 0xFF;
+      tmp[wlen++] = 0xFF;
+    }
+    if (!eeWrite(logOffset, tmp, static_cast<uint8_t>(wlen))) {
+      s.flashErrors++;
+      return;
+    }
+    logOffset += chunk;
+    done += chunk;
+    s.flashBytes += chunk;
+  }
+  headerDirty = true;
+}
+
+uint16_t flashPercent() {
+  uint32_t pct = (logOffset - LOG_START) * 100UL / (LOG_END - LOG_START);
+  return static_cast<uint16_t>(pct > 100 ? 100 : pct);
+}
+
+// Phase + ground pressure, written on each phase change (a handful of writes
+// per flight). Lets the FC resume after a brownout, which wipes the scratch registers.
+void saveFlightState() {
+  if (!s.flashOK) return;
+  uint8_t r[10];
+  r[0] = STATE_MAGIC >> 8;
+  r[1] = STATE_MAGIC & 0xFF;
+  r[2] = flight.phase();
+  r[3] = (s.recording ? PF_RECORDING : 0) | (s.fiveV ? PF_5V : 0) | (dvrWanted ? PF_DVR : 0);
+  memcpy(r + 4, &s.groundPa, 4);
+  uint16_t c = T::crc16(r, 8);
+  r[8] = c >> 8;
+  r[9] = c & 0xFF;
+  eeWrite(STATE_ADDR, r, sizeof r);
+}
+
+bool loadFlightState(uint8_t& phase, uint8_t& flags, float& groundPa) {
+  uint8_t r[10];
+  if (!eeRead(STATE_ADDR, r, sizeof r)) return false;
+  if (((r[0] << 8) | r[1]) != STATE_MAGIC || T::crc16(r, 8) != ((r[8] << 8) | r[9])) return false;
+  phase = r[2];
+  flags = r[3];
+  memcpy(&groundPa, r + 4, 4);
+  return true;
+}
+
+// DUMP: print every logged packet as a hex line. Understands v1 logs too
+// (FAST was 40 bytes then) so old flights can still be pulled off after updating.
+void dumpLog(uint32_t from = LOG_START) {
+  if (!s.flashOK) { logf("# No EEPROM detected"); return; }
+  if (from < LOG_START || from > logOffset) { logf("# Bad DUMP offset (valid %lu..%lu)", (unsigned long)LOG_START, (unsigned long)logOffset); return; }
+  if (flight.inFlight()) { logf("# DUMP refused in flight"); return; }
+  checkpoint(CP_DUMP);
+  logf("# FLASH DUMP START");
+  uint8_t pkt[T::MAX_PACKET_SIZE];
+  uint32_t pos = from, count = 0;
+  while (pos + 4 <= logOffset) {
     rp2040.wdt_reset();
-    sensorRetryAttemptsLeft = SENSOR_RETRY_MAX_ATTEMPTS;
-  } else {
-    delay(20);
-
-    telemetry.imuOK = false;
-    telemetry.fuelGaugeOK = false;
-    telemetry.baroOK = false;
+    if (!eeRead(pos, pkt, 4)) { logf("# READ ERROR"); break; }
+    if (pkt[0] != T::MAGIC_0 || pkt[1] != T::MAGIC_1) { logf("# Lost sync at offset %lu", (unsigned long)pos); break; }
+    size_t len = (pkt[2] == 1 && pkt[3] == T::PACKET_FAST) ? 40 : T::packetSize(pkt[3]);
+    if (len < 4 || pos + len > logOffset) break;
+    if (!eeRead(pos + 4, pkt + 4, static_cast<uint8_t>(len - 4))) { logf("# READ ERROR"); break; }
+    if (!printHex(pkt, len, true)) break;
+    pos += len;
+    count++;
   }
+  logf("# FLASH DUMP END - %lu packets", (unsigned long)count);
 }
 
-
-Telemetry::AckResult handleCommand(const Telemetry::CommandData& cmd) {
-  switch (cmd.command) {
-    case Telemetry::CMD_CLEAR_FLASH:
-      eepromClearLog();
-      Serial.println("CMD: clear flash");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_START_RECORDING:
-      noteManualRecordingOverride(millis());
-      if (startRecording(millis())) {
-        Serial.println("CMD: start recording (DVR triggered, data recording in 3s)");
-        return Telemetry::ACK_APPLIED;
-      }
-      Serial.println("CMD: start recording refused (5V rail off or already recording)");
-      return Telemetry::ACK_REFUSED;
-
-    case Telemetry::CMD_STOP_RECORDING:
-      stopRecording(millis());
-      noteManualRecordingOverride(millis());
-      Serial.println("CMD: stop recording (DVR stopped, 5V off in 4min)");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_CALIBRATE_IMU:
-      calibrateIMUUpright();
-      Serial.println("CMD: calibrate IMU (current pose = upright zero)");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_CALIBRATE_BAROMETER:
-      calibrateBarometerZero(telemetry.baroPressure);
-      Serial.println("CMD: calibrate barometer (current pressure = zero altitude)");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_DVR_TRIGGER:
-      triggerDvrRecordToggle();
-      Serial.println("CMD: DVR debug button-press toggle fired");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_5V_ON:
-      setFiveVEnabled(true);
-      Serial.println("CMD: 5V rail ON");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_5V_OFF:
-      setFiveVEnabled(false);
-      Serial.println("CMD: 5V rail OFF");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_BUZZER_MUTE:
-      setBuzzerMuted(true);
-      Serial.println("CMD: buzzer muted");
-      return Telemetry::ACK_APPLIED;
-
-    case Telemetry::CMD_BUZZER_UNMUTE:
-      setBuzzerMuted(false);
-      Serial.println("CMD: buzzer unmuted");
-      return Telemetry::ACK_APPLIED;
-
-    default:
-      Serial.print("CMD: unknown command id ");
-      Serial.println(cmd.command);
-      return Telemetry::ACK_UNKNOWN;
-  }
-}
-
-constexpr uint32_t RX_DWELL_MS = 60;
-uint32_t rxModeEnteredMs = 0;
-bool radioWasInRxMode = false;
-
-bool radioSafeToSend() {
-  bool nowInRx = telemetry.loraOK && rf95.mode() == RHGenericDriver::RHModeRx;
-  if (nowInRx && !radioWasInRxMode) {
-    rxModeEnteredMs = millis();
-  }
-  radioWasInRxMode = nowInRx;
-  return !nowInRx || (millis() - rxModeEnteredMs >= RX_DWELL_MS);
-}
-
-constexpr uint32_t RADIO_STUCK_TX_MS = 1000;
-uint32_t radioTxEnteredMs = 0;
-bool radioWasInTxMode = false;
-
-void checkRadioStuckInTx(uint32_t now) {
-  bool nowInTx = telemetry.loraOK && rf95.mode() == RHGenericDriver::RHModeTx;
-  if (nowInTx && !radioWasInTxMode) {
-    radioTxEnteredMs = now;
-  }
-  radioWasInTxMode = nowInTx;
-
-  if (nowInTx && (now - radioTxEnteredMs) >= RADIO_STUCK_TX_MS) {
-    rf95.setModeIdle();
-    radioWasInTxMode = false;
-    Serial.println("Radio stuck in TX mode - forced back to idle.");
-    sendAlert(Telemetry::ALERT_RADIO_STUCK_RECOVERED, Telemetry::ALERT_WARNING,
-              "radio stuck in TX, forced idle");
-  }
-}
-
-void checkRadioCommands() {
-  if (!telemetry.loraOK) {
-    return;
-  }
-
-  setCheckpoint(CP_RADIO_AVAILABLE);
-  if (!rf95.available()) {
-    return;
-  }
-
-  uint8_t buffer[RH_RF95_MAX_MESSAGE_LEN];
-  uint8_t length = sizeof(buffer);
-
-  setCheckpoint(CP_RADIO_RECV);
-  if (!rf95.recv(buffer, &length)) {
-    return;
-  }
-
-  Telemetry::CommandData cmd;
-  if (Telemetry::parseCommand(buffer, length, cmd)) {
-    Telemetry::AckResult result = handleCommand(cmd);
-    sendAck(cmd.sequence, cmd.command, result);
-  } else {
-    Serial.print("Received radio packet failed parseCommand, len=");
-    Serial.print(length);
-    Serial.print(": ");
-    printRawPacket(buffer, length);
-  }
-}
-
-char serialCmdBuf[16];
-uint8_t serialCmdLen = 0;
-
-void handleSerialCommand(const char* cmd) {
-  setCheckpoint(CP_SERIAL_COMMAND);
-  if (strcasecmp(cmd, "DUMP") == 0) {
-    dumpFlashToSerial();
-  } else if (strncasecmp(cmd, "DUMP ", 5) == 0) {
-    const char* arg = cmd + 5;
-    while (*arg == ' ') {
-      arg++;
-    }
-    char* endPtr = nullptr;
-    unsigned long offset = strtoul(arg, &endPtr, 10);
-    if (endPtr == arg) {
-      Serial.println("# DUMP <offset> needs a numeric byte offset");
-    } else {
-      dumpFlashToSerial(static_cast<uint32_t>(offset));
-    }
-  } else if (strcasecmp(cmd, "CLEAR") == 0) {
-    eepromClearLog();
-    Serial.println("# Flash log cleared.");
-  } else if (strcasecmp(cmd, "RECORD") == 0) {
-    noteManualRecordingOverride(millis());
-    if (startRecording(millis())) {
-      Serial.println("# Start recording: DVR triggered, data recording in 3s.");
-    } else {
-      Serial.println("# Start recording refused: 5V rail off or already recording.");
-    }
-  } else if (strcasecmp(cmd, "STOP") == 0) {
-    stopRecording(millis());
-    noteManualRecordingOverride(millis());
-    Serial.println("# Stop recording: DVR stopped, 5V rail off in 4min.");
-  } else if (strcasecmp(cmd, "CALIBRATE_IMU") == 0) {
-    calibrateIMUUpright();
-    Serial.println("# IMU calibrated (current pose = upright zero).");
-  } else if (strcasecmp(cmd, "CALIBRATE_BARO") == 0) {
-    calibrateBarometerZero(telemetry.baroPressure);
-    Serial.println("# Barometer calibrated (current pressure = zero altitude).");
-  } else if (strcasecmp(cmd, "5VON") == 0) {
-    setFiveVEnabled(true);
-    Serial.println("# 5V rail ON.");
-  } else if (strcasecmp(cmd, "5VOFF") == 0) {
-    setFiveVEnabled(false);
-    Serial.println("# 5V rail OFF.");
-  } else if (strcasecmp(cmd, "MUTE") == 0) {
-    setBuzzerMuted(true);
-    Serial.println("# Buzzer muted.");
-  } else if (strcasecmp(cmd, "UNMUTE") == 0) {
-    setBuzzerMuted(false);
-    Serial.println("# Buzzer unmuted.");
-  } else if (strcasecmp(cmd, "DVRTEST") == 0) {
-    triggerDvrRecordToggle();
-    Serial.println("# DVR debug button-press toggle fired.");
-  } else if (strcasecmp(cmd, "RAWON") == 0) {
-    verboseRawPackets = true;
-    Serial.println("# Raw packet hex dump ON (every FAST/STATUS/ORIENTATION/ACK/ALERT send).");
-  } else if (strcasecmp(cmd, "RAWOFF") == 0) {
-    verboseRawPackets = false;
-    Serial.println("# Raw packet hex dump OFF.");
-  } else if (strcasecmp(cmd, "FUELGAUGE") == 0) {
-    initFuelGauge();
-  } else if (strcasecmp(cmd, "VERBOSEON") == 0) {
-    verboseCheckpoints = true;
-    Serial.println("# Verbose checkpoint logging ON (prints every CP_* transition, including every loop top).");
-  } else if (strcasecmp(cmd, "VERBOSEOFF") == 0) {
-    verboseCheckpoints = false;
-    Serial.println("# Verbose checkpoint logging OFF.");
-  } else {
-    Serial.print("# Unknown command: ");
-    Serial.println(cmd);
-    Serial.println(
-        "# Known commands: DUMP, CLEAR, RECORD, STOP, CALIBRATE_IMU, "
-        "CALIBRATE_BARO, 5VON, 5VOFF, MUTE, UNMUTE, DVRTEST, RAWON, RAWOFF, "
-        "FUELGAUGE, VERBOSEON, VERBOSEOFF");
-  }
-}
-
-void checkSerialCommands() {
-  while (Serial.available() > 0) {
-    char c = static_cast<char>(Serial.read());
-
-    if (c == '\n' || c == '\r') {
-      if (serialCmdLen > 0) {
-        serialCmdBuf[serialCmdLen] = '\0';
-        handleSerialCommand(serialCmdBuf);
-        serialCmdLen = 0;
-      }
-    } else if (serialCmdLen < sizeof(serialCmdBuf) - 1) {
-      serialCmdBuf[serialCmdLen++] = c;
-    }
-  }
-}
-
+// ============================================================== radio
+uint16_t seqFast = 0, seqStatus = 0, seqOrient = 0, seqAck = 0, seqAlert = 0, seqEvent = 0;
+uint16_t seqFastLog = 0, seqStatusLog = 0, seqOrientLog = 0;  // logged packets count separately
+uint32_t rxEnteredMs = 0, txEnteredMs = 0;
+bool wasRx = false, wasTx = false;
 
 void setupRadio() {
-  SPI.setSCK(RFM95_SCK_PIN);
-  SPI.setTX(RFM95_MOSI_PIN);
-  SPI.setRX(RFM95_MISO_PIN);
-
-  pinMode(RFM95_RST, OUTPUT);
-  digitalWrite(RFM95_RST, HIGH);
-
-  digitalWrite(RFM95_RST, LOW);
+  SPI.setSCK(PIN_LORA_SCK);
+  SPI.setTX(PIN_LORA_MOSI);
+  SPI.setRX(PIN_LORA_MISO);
+  pinMode(PIN_LORA_RST, OUTPUT);
+  digitalWrite(PIN_LORA_RST, LOW);
   delay(10);
-  digitalWrite(RFM95_RST, HIGH);
+  digitalWrite(PIN_LORA_RST, HIGH);
   delay(10);
+  s.loraOK = rf95.init();
+  if (s.loraOK) {
+    rf95.setFrequency(LORA_FREQ_MHZ);
+    rf95.setTxPower(LORA_TX_DBM, false);
+    rf95.setSpreadingFactor(LORA_SF);
+    rf95.setSignalBandwidth(LORA_BW_HZ);
+    rf95.setCodingRate4(LORA_CR_DENOM);
+  }
+  logf("# LoRa %s", s.loraOK ? "OK" : "NOT FOUND");
+}
 
-  if (!rf95.init()) {
-    Serial.println("ERROR: RFM9x not detected!");
-    telemetry.loraOK = false;
+// True when a packet may be sent now: not mid-transmission, and the radio has
+// listened for at least 60 ms so ground commands get a window.
+bool radioReady(uint32_t now) {
+  if (!s.loraOK) return true;
+  uint8_t mode = rf95.mode();
+  bool inRx = mode == RHGenericDriver::RHModeRx;
+  if (inRx && !wasRx) rxEnteredMs = now;
+  wasRx = inRx;
+  if (mode == RHGenericDriver::RHModeTx) return false;
+  return !inRx || now - rxEnteredMs >= 60;
+}
+
+void checkRadioStuck(uint32_t now) {
+  if (!s.loraOK) return;
+  bool inTx = rf95.mode() == RHGenericDriver::RHModeTx;
+  if (inTx && !wasTx) txEnteredMs = now;
+  wasTx = inTx;
+  if (inTx && now - txEnteredMs >= 1000) {
+    rf95.setModeIdle();
+    wasTx = false;
+    logf("# Radio stuck in TX - forced idle");
+  }
+}
+
+// Send one packet: hex to USB if streaming, then radio. Never blocks: RH's
+// send() would wait for a previous TX, so we refuse while still transmitting.
+bool transmit(const uint8_t* buf, size_t len) {
+  bool sent = true;
+  if (s.loraOK) {
+    if (rf95.mode() == RHGenericDriver::RHModeTx) return false;
+    checkpoint(CP_RADIO_TX);
+    sent = rf95.send(buf, len);
+  }
+  if (sent && rawStream) printHex(buf, len);
+  return sent;
+}
+
+void sendAlert(T::AlertCode code, T::AlertSeverity sev, const char* msg) {
+  T::AlertData d;
+  d.code = code;
+  d.severity = sev;
+  memset(d.message, 0, sizeof d.message);
+  strncpy(d.message, msg, sizeof d.message - 1);
+  uint8_t buf[T::ALERT_PACKET_SIZE];
+  size_t n = T::serializeAlert(d, seqAlert++, millis(), buf);
+  transmit(buf, n);
+  logf("# ALERT: %s", msg);
+}
+
+// Phase-change events: each is sent twice for reliability.
+struct QueuedEvent { uint8_t buf[T::EVENT_PACKET_SIZE]; uint8_t sendsLeft; };
+QueuedEvent eventQueue[4];
+uint8_t eventHead = 0, eventCount = 0;
+
+void queueEventTx(const uint8_t* buf) {
+  if (eventCount == 4) { eventHead = (eventHead + 1) % 4; eventCount--; }
+  QueuedEvent& e = eventQueue[(eventHead + eventCount) % 4];
+  memcpy(e.buf, buf, T::EVENT_PACKET_SIZE);
+  e.sendsLeft = 2;
+  eventCount++;
+}
+
+// ============================================================== packet builders
+uint8_t buildStatusFlags() {
+  return (s.recording ? T::STATUS_RECORDING : 0) | (s.fiveV ? T::STATUS_5V_ACTIVE : 0) |
+         (s.gpsFix ? T::STATUS_GPS_FIX : 0) | (s.gpsOK ? T::STATUS_GPS_OK : 0) |
+         (s.baroOK ? T::STATUS_BARO_OK : 0) | (s.imuOK ? T::STATUS_IMU_OK : 0) |
+         (s.flashOK ? T::STATUS_FLASH_OK : 0) | (s.loraOK ? T::STATUS_LORA_OK : 0);
+}
+
+int16_t clamp16(float v) {
+  if (!(v == v)) return 0;
+  return static_cast<int16_t>(v > 32767.0f ? 32767.0f : (v < -32767.0f ? -32767.0f : v));
+}
+
+size_t buildFast(uint8_t* buf, uint16_t seq, uint32_t now) {
+  T::FastData d;
+  d.latitude_e6 = static_cast<int32_t>(s.lat * 1e6);
+  d.longitude_e6 = static_cast<int32_t>(s.lon * 1e6);
+  d.altitude_dm = clamp16(flight.altitude() * 10.0f);
+  d.accel_x_mg = clamp16(s.ax / Flight::G * 1000.0f);
+  d.accel_y_mg = clamp16(s.ay / Flight::G * 1000.0f);
+  d.accel_z_mg = clamp16(s.az / Flight::G * 1000.0f);
+  d.gyro_x_cdeg = clamp16(s.gx * 5729.578f);
+  d.gyro_y_cdeg = clamp16(s.gy * 5729.578f);
+  d.gyro_z_cdeg = clamp16(s.gz * 5729.578f);
+  d.pressure_pa = s.pressurePa;
+  d.status = buildStatusFlags();
+  d.gps_satellites = s.sats;
+  d.phase = flight.phase();
+  d.flags2 = (s.fuelGaugeOK ? T::FLAG2_FUEL_GAUGE_OK : 0) |
+             (flight.phase() == T::PHASE_ARMED ? T::FLAG2_ARMED : 0) |
+             (s.muted ? T::FLAG2_BUZZER_MUTED : 0) | (s.warmRestart ? T::FLAG2_WARM_RESTART : 0) |
+             (s.logFull ? T::FLAG2_LOG_FULL : 0) | (dvrRecording ? T::FLAG2_CAMERA_REC : 0);
+  d.vspeed_dms = clamp16(flight.vspeed() * 10.0f);
+  return T::serializeFast(d, seq, now, buf);
+}
+
+size_t buildStatus(uint8_t* buf, uint16_t seq, uint32_t now) {
+  T::StatusData d;
+  d.battery_mv = s.batteryMV;
+  d.flash_percent = s.flashOK ? flashPercent() : 0;
+  d.lora_rssi = -127;  // ground station fills these in
+  d.lora_snr = 0;
+  d.gps_satellites = s.sats;
+  d.status = buildStatusFlags();
+  d.flash_bytes_written = s.flashBytes;
+  d.flash_errors = s.flashErrors;
+  d.gps_unix_time = s.gpsUnixTime;
+  return T::serializeStatus(d, seq, now, buf);
+}
+
+size_t buildOrientation(uint8_t* buf, uint16_t seq, uint32_t now) {
+  float w, x, y, z;
+  calibratedQuat(w, x, y, z);
+  T::OrientationData d;
+  d.quat_w = clamp16(w * 10000.0f);
+  d.quat_x = clamp16(x * 10000.0f);
+  d.quat_y = clamp16(y * 10000.0f);
+  d.quat_z = clamp16(z * 10000.0f);
+  d.calibration = madgwickUpdates >= 200 ? (3 << 6) : 0;
+  d.reserved = 0;
+  return T::serializeOrientation(d, seq, now, buf);
+}
+
+// ============================================================== buzzer
+struct Beep { uint16_t on, off; };
+const Beep BEEP_BOOT[]    = {{800, 0}};
+const Beep BEEP_GPS[]     = {{120, 120}, {120, 0}};
+const Beep BEEP_ARMED[]   = {{80, 80}, {80, 80}, {300, 0}};
+const Beep BEEP_DISARM[]  = {{300, 0}};
+const Beep BEEP_REC_ON[]  = {{100, 100}, {100, 100}, {100, 0}};
+const Beep BEEP_REC_OFF[] = {{100, 100}, {100, 100}, {100, 100}, {100, 100}, {100, 0}};
+const Beep BG_IDLE[]      = {{40, 4960}};
+const Beep BG_ARMED[]     = {{60, 140}, {60, 1740}};
+const Beep BG_FAULT[]     = {{80, 150}};
+const Beep BG_BEACON[]    = {{600, 1400}};
+
+const Beep* bzPattern = nullptr;
+uint8_t bzCount = 0, bzIndex = 0;
+bool bzRepeat = false, bzEvent = false, bzOn = false;
+uint32_t bzPhaseMs = 0;
+
+void bzOutput(bool on) {
+  bzOn = on;
+  analogWrite(PIN_BUZZER, on && !s.muted ? BUZZER_VOLUME : 0);
+}
+
+void bzStart(const Beep* p, uint8_t n, bool repeat, bool event) {
+  if (!event && p == bzPattern) return;
+  bzPattern = p;
+  bzCount = n;
+  bzIndex = 0;
+  bzRepeat = repeat;
+  bzEvent = event;
+  bzPhaseMs = millis();
+  if (p) bzOutput(true); else bzOutput(false);
+}
+
+template <size_t N> void beep(const Beep (&p)[N]) { bzStart(p, N, false, true); }
+template <size_t N> void background(const Beep (&p)[N]) { if (!bzEvent) bzStart(p, N, true, false); }
+void backgroundSilent() { if (!bzEvent && bzPattern) bzStart(nullptr, 0, false, false); }
+
+void updateBuzzer(uint32_t now) {
+  if (!bzPattern) return;
+  const Beep& b = bzPattern[bzIndex];
+  if (bzOn) {
+    if (now - bzPhaseMs >= b.on) { bzOutput(false); bzPhaseMs = now; }
+    return;
+  }
+  if (now - bzPhaseMs < b.off) return;
+  if (++bzIndex >= bzCount) {
+    if (!bzRepeat) { bzPattern = nullptr; bzEvent = false; bzOutput(false); return; }
+    bzIndex = 0;
+  }
+  bzOutput(true);
+  bzPhaseMs = now;
+}
+
+// ============================================================== recording (camera + log)
+bool dvrPulse = false;
+uint32_t dvrPulseEndMs = 0, dvrNextOkMs = 0;
+uint32_t manualRecordAtMs = 0, recordingStartMs = 0, landedAtMs = 0;
+
+void dvrPress(uint32_t now) {
+  if (dvrPulse || static_cast<int32_t>(now - dvrNextOkMs) < 0) return;
+  digitalWrite(PIN_DVR, LOW);
+  pinMode(PIN_DVR, OUTPUT);  // pull the camera's button pad to ground
+  dvrPulse = true;
+  dvrPulseEndMs = now + DVR_PRESS_MS;
+  dvrNextOkMs = now + DVR_MIN_GAP_MS;
+  dvrRecording = !dvrRecording;
+}
+
+// Presses the camera button whenever what we want differs from what it's doing.
+void serviceDvr(uint32_t now) {
+  if (dvrPulse) {
+    if (static_cast<int32_t>(now - dvrPulseEndMs) >= 0) {
+      pinMode(PIN_DVR, INPUT);  // release (float)
+      dvrPulse = false;
+    }
+    return;
+  }
+  if (s.fiveV && dvrWanted != dvrRecording && static_cast<int32_t>(now - dvrReadyAtMs) >= 0) {
+    dvrPress(now);
+  }
+}
+
+void startLogging(uint32_t now) {
+  manualRecordAtMs = 0;
+  if (s.recording || !s.flashOK || s.logFull) return;
+  s.recording = true;
+  recordingStartMs = now;
+  beep(BEEP_REC_ON);
+}
+
+void stopLogging(uint32_t now) {
+  manualRecordAtMs = 0;
+  if (!s.recording) return;
+  s.recording = false;
+  flushHeader(now);
+  beep(BEEP_REC_OFF);
+}
+
+void stopEverything(uint32_t now) {
+  stopLogging(now);
+  dvrWanted = false;
+  if (s.fiveV) fiveVOffAtMs = now + FIVE_V_OFF_AFTER_STOP_MS;
+}
+
+void updateRecording(uint32_t now) {
+  if (manualRecordAtMs && static_cast<int32_t>(now - manualRecordAtMs) >= 0) startLogging(now);
+
+  uint8_t ph = flight.phase();
+  if (ph == T::PHASE_LANDED && (s.recording || dvrWanted) && now - landedAtMs >= STOP_AFTER_LANDING_MS) {
+    stopEverything(now);
+    sendAlert(T::ALERT_RECORDING_AUTO_STOPPED, T::ALERT_INFO, "landed - recording stopped");
+  }
+  if (!flight.inFlight() && s.recording && ph != T::PHASE_LANDED && now - recordingStartMs >= MAX_MANUAL_RECORD_MS) {
+    stopEverything(now);
+    sendAlert(T::ALERT_RECORDING_AUTO_STOPPED, T::ALERT_WARNING, "max manual recording time");
+  }
+  if (fiveVOffAtMs && static_cast<int32_t>(now - fiveVOffAtMs) >= 0 && !s.recording &&
+      !flight.armedOrFlying()) {
+    setFiveV(false, now);
+  }
+  if (s.flashOK && headerDirty && now - headerWrittenMs >= 1000) flushHeader(now);
+}
+
+// ============================================================== flight events
+void onFlightEvent(const T::EventData& e, uint32_t now) {
+  static const char* names[] = {"IDLE", "ARMED", "BOOST", "COAST", "DESCENT", "CHUTE", "LANDED"};
+  switch (e.phase) {
+    case T::PHASE_ARMED:
+      if (e.reason == T::REASON_ABORT) {
+        stopLogging(now);
+        sendAlert(T::ALERT_RECORDING_AUTO_STOPPED, T::ALERT_WARNING, "false launch - re-armed");
+      } else {
+        beep(BEEP_ARMED);
+      }
+      break;
+    case T::PHASE_BOOST:
+      startLogging(now);
+      dvrWanted = true;
+      fiveVOffAtMs = 0;
+      break;
+    case T::PHASE_LANDED:
+      landedAtMs = now;
+      break;
+    case T::PHASE_IDLE:
+      beep(BEEP_DISARM);
+      break;
+    default:
+      break;
+  }
+
+  uint8_t buf[T::EVENT_PACKET_SIZE];
+  T::serializeEvent(e, seqEvent++, now, buf);
+  logPacket(buf, sizeof buf, now);
+  queueEventTx(buf);
+  if (rawStream) printHex(buf, sizeof buf);
+  flushHeader(now);
+  saveFlightState();
+  logf("# PHASE %s  alt %d dm  max %d dm  peak %u cg", e.phase < 7 ? names[e.phase] : "?",
+       e.altitude_dm, e.max_altitude_dm, e.peak_accel_cg);
+}
+
+// ============================================================== commands
+T::AckResult cmdArm(uint32_t now) {
+  if (flight.inFlight()) return T::ACK_LOCKED;
+  if (flight.phase() == T::PHASE_ARMED) return T::ACK_IGNORED;
+  setFiveV(true, now);
+  if (!s.imuOK && !s.baroOK) return T::ACK_REFUSED;  // nothing to detect a launch with
+  s.groundPa = 0;  // zero altitude at the pad
+  flight.resetBaro();
+  flight.arm(now);
+  if (DVR_START_ON_ARM) dvrWanted = true;
+  fiveVOffAtMs = 0;
+  return T::ACK_APPLIED;
+}
+
+T::AckResult cmdDisarm(uint32_t now) {
+  if (flight.inFlight()) return T::ACK_LOCKED;
+  if (flight.phase() == T::PHASE_IDLE) return T::ACK_IGNORED;
+  flight.disarm(now);
+  stopLogging(now);
+  dvrWanted = false;
+  if (s.fiveV) fiveVOffAtMs = now + DVR_BOOT_MS + 2000;  // let the camera finish its file
+  return T::ACK_APPLIED;
+}
+
+T::AckResult handleCommand(uint8_t cmd, uint32_t now) {
+  checkpoint(CP_COMMANDS);
+  bool flying = flight.inFlight();
+  switch (cmd) {
+    case T::CMD_BUZZER_MUTE:   s.muted = true; bzOutput(bzOn); return T::ACK_APPLIED;
+    case T::CMD_BUZZER_UNMUTE: s.muted = false; return T::ACK_APPLIED;
+    case T::CMD_ARM:           return cmdArm(now);
+    case T::CMD_DISARM:        return cmdDisarm(now);
+    default: break;
+  }
+  if (flying) return T::ACK_LOCKED;  // nothing below is allowed in flight
+
+  switch (cmd) {
+    case T::CMD_START_RECORDING:
+      if (s.recording) return T::ACK_IGNORED;
+      if (!s.fiveV) setFiveV(true, now);
+      dvrWanted = true;
+      fiveVOffAtMs = 0;
+      manualRecordAtMs = now + MANUAL_RECORD_DELAY_MS;
+      return s.flashOK ? T::ACK_APPLIED : T::ACK_REFUSED;
+    case T::CMD_STOP_RECORDING:
+      stopEverything(now);
+      return T::ACK_APPLIED;
+    case T::CMD_CLEAR_FLASH:
+      if (s.recording) return T::ACK_REFUSED;
+      clearLog();
+      return T::ACK_APPLIED;
+    case T::CMD_CALIBRATE_IMU:
+      calibrateIMUUpright();
+      return T::ACK_APPLIED;
+    case T::CMD_CALIBRATE_BAROMETER:
+      s.groundPa = 0;
+      flight.resetBaro();
+      return T::ACK_APPLIED;
+    case T::CMD_5V_ON:
+      setFiveV(true, now);
+      return T::ACK_APPLIED;
+    case T::CMD_5V_OFF:
+      if (flight.phase() == T::PHASE_ARMED) return T::ACK_REFUSED;  // disarm first
+      setFiveV(false, now);
+      return T::ACK_APPLIED;
+    case T::CMD_DVR_TRIGGER:
+      dvrPress(now);
+      dvrWanted = dvrRecording;  // debug press: accept the new state
+      return T::ACK_APPLIED;
+    default:
+      return T::ACK_UNKNOWN;
+  }
+}
+
+void sendAck(uint16_t seq, uint8_t cmd, T::AckResult r, bool viaRadio) {
+  T::AckData d{seq, cmd, static_cast<uint8_t>(r)};
+  uint8_t buf[T::ACK_PACKET_SIZE];
+  size_t n = T::serializeAck(d, seqAck++, buf);
+  printHex(buf, n);
+  if (viaRadio && s.loraOK && rf95.mode() != RHGenericDriver::RHModeTx) rf95.send(buf, n);
+}
+
+void checkRadioCommands(uint32_t now) {
+  if (!s.loraOK) return;
+  checkpoint(CP_RADIO_RX);
+  if (!rf95.available()) return;
+  uint8_t buf[RH_RF95_MAX_MESSAGE_LEN];
+  uint8_t len = sizeof buf;
+  if (!rf95.recv(buf, &len)) return;
+  T::CommandData c;
+  if (T::parseCommand(buf, len, c)) {
+    T::AckResult r = handleCommand(c.command, now);
+    logf("# radio cmd 0x%02X -> %u", c.command, r);
+    sendAck(c.sequence, c.command, r, true);
+  }
+}
+
+void printStatus(uint32_t now) {
+  static const char* names[] = {"IDLE", "ARMED", "BOOST", "COAST", "DESCENT", "CHUTE", "LANDED"};
+  logf("# phase=%s 5V=%d imu=%d baro=%d gps=%d fix=%d sats=%u lora=%d flash=%d(%u%%) rec=%d batt=%umV alt=%ddm",
+       names[flight.phase()], s.fiveV, s.imuOK, s.baroOK, s.gpsOK, s.gpsFix, s.sats, s.loraOK,
+       s.flashOK, flashPercent(), s.recording, s.batteryMV, clamp16(flight.altitude() * 10.0f));
+  logf("# gps bytes=%lu ubx=%lu navpvt=%lu ckfail=%lu  uptime=%lus", (unsigned long)ubxBytes,
+       (unsigned long)ubxValid, (unsigned long)navPvtCount, (unsigned long)ubxCkFail, (unsigned long)(now / 1000));
+}
+
+int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+void handleSerialLine(char* line, uint32_t now) {
+  static const struct { const char* name; uint8_t cmd; } textCmds[] = {
+      {"ARM", T::CMD_ARM}, {"DISARM", T::CMD_DISARM}, {"RECORD", T::CMD_START_RECORDING},
+      {"STOP", T::CMD_STOP_RECORDING}, {"CLEAR", T::CMD_CLEAR_FLASH},
+      {"CALIBRATE_IMU", T::CMD_CALIBRATE_IMU}, {"CALIBRATE_BARO", T::CMD_CALIBRATE_BAROMETER},
+      {"5VON", T::CMD_5V_ON}, {"5VOFF", T::CMD_5V_OFF}, {"MUTE", T::CMD_BUZZER_MUTE},
+      {"UNMUTE", T::CMD_BUZZER_UNMUTE}, {"DVRTEST", T::CMD_DVR_TRIGGER},
+  };
+  static const char* results[] = {"OK", "REFUSED", "IGNORED", "UNKNOWN", "LOCKED (in flight)"};
+
+  if (strncmp(line, "TX:", 3) == 0) {  // binary command packet, same as the radio
+    uint8_t buf[T::COMMAND_PACKET_SIZE];
+    const char* hex = line + 3;
+    if (strlen(hex) != 2 * sizeof buf) { logf("# BAD TX"); return; }
+    for (size_t i = 0; i < sizeof buf; i++) {
+      int hi = hexNibble(hex[2 * i]), lo = hexNibble(hex[2 * i + 1]);
+      if (hi < 0 || lo < 0) { logf("# BAD TX"); return; }
+      buf[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    T::CommandData c;
+    if (!T::parseCommand(buf, sizeof buf, c)) { logf("# BAD TX (crc/version)"); return; }
+    sendAck(c.sequence, c.command, handleCommand(c.command, now), false);
     return;
   }
 
-  rf95.setFrequency(RF95_FREQ_MHZ);
-  rf95.setTxPower(RF95_TX_POWER_DBM, false);
-  rf95.setSpreadingFactor(RF95_SPREADING_FACTOR);
-  rf95.setSignalBandwidth(RF95_BANDWIDTH_HZ);
-  rf95.setCodingRate4(RF95_CODING_RATE_DENOM);
-
-  telemetry.loraOK = true;
-
-  Serial.print("RFM9x OK @ ");
-  Serial.print(RF95_FREQ_MHZ);
-  Serial.println(" MHz");
+  for (char* p = line; *p; p++) *p = static_cast<char>(toupper(*p));
+  for (auto& t : textCmds) {
+    if (strcmp(line, t.name) == 0) {
+      T::AckResult r = handleCommand(t.cmd, now);
+      logf("# %s: %s", t.name, results[r]);
+      return;
+    }
+  }
+  if (strcmp(line, "PING") == 0)        logf("# FC PONG v%u", T::PROTOCOL_VERSION);
+  else if (strcmp(line, "STATUS") == 0) printStatus(now);
+  else if (strcmp(line, "DUMP") == 0)   dumpLog();
+  else if (strncmp(line, "DUMP ", 5) == 0) dumpLog(strtoul(line + 5, nullptr, 10));  // resume from byte offset
+  else if (strcmp(line, "RAWON") == 0)  { rawStream = true; logf("# raw stream ON"); }
+  else if (strcmp(line, "RAWOFF") == 0) { rawStream = false; logf("# raw stream OFF"); }
+  else logf("# Commands: PING STATUS ARM DISARM RECORD STOP DUMP CLEAR CALIBRATE_IMU CALIBRATE_BARO "
+            "5VON 5VOFF MUTE UNMUTE DVRTEST RAWON RAWOFF, or TX:<hex>");
 }
 
+void checkSerialCommands(uint32_t now) {
+  static char buf[48];
+  static uint8_t len = 0;
+  int budget = 64;
+  while (Serial.available() > 0 && budget-- > 0) {
+    char c = static_cast<char>(Serial.read());
+    if (c == '\n' || c == '\r') {
+      if (len) { buf[len] = 0; handleSerialLine(buf, now); len = 0; }
+    } else if (len < sizeof buf - 1) {
+      buf[len++] = c;
+    }
+  }
+}
 
-bool bootWasWatchdogReset = false;
-bool bootWasBrownout = false;
-uint32_t lastCheckpoint = 0;
+// ============================================================== LEDs
+// 1: system/phase  2: GPS  3: sensors+log  4: radio. Off in flight to save
+// power; a short white strobe every 2 s once landed to help find it at dusk.
+uint32_t lastLedMs = 0, lastLedHash = 0;
+
+void updateLeds(uint32_t now) {
+  if (now - lastLedMs < 50) return;
+  lastLedMs = now;
+  const uint32_t OFF = 0, GREEN = pixels.Color(0, 200, 0), AMBER = pixels.Color(255, 110, 0),
+                 RED = pixels.Color(220, 0, 0), BLUE = pixels.Color(0, 70, 255),
+                 PURPLE = pixels.Color(150, 0, 220), WHITE = pixels.Color(255, 255, 255);
+  bool blink = (now % 500) < 250;
+  uint32_t c[LED_COUNT] = {OFF, OFF, OFF, OFF};
+  uint8_t ph = flight.phase();
+
+  if (flight.inFlight()) {
+    // all off
+  } else if (ph == T::PHASE_LANDED) {
+    if (now % 2000 < 60) for (auto& x : c) x = WHITE;
+  } else {
+    c[0] = ph == T::PHASE_ARMED ? (blink ? RED : OFF) : GREEN;
+    c[1] = !s.gpsOK ? AMBER : s.gpsFix ? BLUE : s.sats ? PURPLE : RED;
+    bool sensorFault = s.fiveV && (!s.imuOK || !s.baroOK);
+    c[2] = !s.flashOK ? AMBER : sensorFault ? (blink ? AMBER : OFF) : s.recording ? (blink ? RED : OFF) : OFF;
+    c[3] = s.loraOK ? GREEN : AMBER;
+  }
+
+  uint32_t hash = c[0] ^ (c[1] * 3) ^ (c[2] * 7) ^ (c[3] * 13);
+  if (hash == lastLedHash) return;  // only push to the LEDs when something changed
+  lastLedHash = hash;
+  for (uint8_t i = 0; i < LED_COUNT; i++) pixels.setPixelColor(i, c[i]);
+  pixels.show();
+}
+
+void updateBuzzerBackground(uint32_t now) {
+  uint8_t ph = flight.phase();
+  if (flight.inFlight()) backgroundSilent();
+  else if (ph == T::PHASE_LANDED) {
+    if (now - landedAtMs >= BEACON_AFTER_LANDING_MS) background(BG_BEACON); else backgroundSilent();
+  } else if (s.fiveV && (!s.imuOK || !s.baroOK)) background(BG_FAULT);
+  else if (ph == T::PHASE_ARMED) background(BG_ARMED);
+  else background(BG_IDLE);
+}
+
+// ============================================================== setup
+bool bootWasWatchdog = false, bootWasBrownout = false;
+uint32_t bootCheckpoint = 0;
 
 void setup() {
-  bootWasWatchdogReset = watchdog_caused_reboot();
+  RP2040::resetReason_t reason = rp2040.getResetReason();
+  bootWasWatchdog = reason == RP2040::WDT_RESET;
+  bootWasBrownout = reason == RP2040::BROWNOUT_RESET;
 
-  bootWasBrownout = rp2040.getResetReason() == RP2040::BROWNOUT_RESET;
+  bool scratchValid = watchdog_hw->scratch[1] == SCRATCH_MAGIC;
+  uint32_t saved = watchdog_hw->scratch[2];
+  bootCheckpoint = scratchValid ? watchdog_hw->scratch[0] : 0;
+  uint8_t resumePhase = T::PHASE_IDLE, resumeFlags = 0;
+  uint32_t resumeFlightMs = 0;
+  float resumeGroundPa = 0;
+  if (scratchValid && (reason == RP2040::WDT_RESET || reason == RP2040::SOFT_RESET)) {
+    resumePhase = saved & 0x0F;
+    resumeFlags = saved & 0xF0;
+    resumeFlightMs = (saved >> 8) * 100UL;
+    uint32_t g = watchdog_hw->scratch[3];
+    memcpy(&resumeGroundPa, &g, 4);
+  }
 
-  lastCheckpoint = lastCheckpointBeforeThisBoot();
-
-  Serial.begin(115200);
-  delay(1000);
-
-  Serial.println();
-  Serial.println("================================");
-  Serial.println(" RP2040 TELEMETRY TEST");
-  Serial.println("================================");
-
-  Serial.println("[BOOT] buzzer/neopixel init...");
-  pinMode(BUZZER_PIN, OUTPUT);
+  // Power the camera rail straight back up if we were flying, before anything slow.
+  bool fastResume = resumePhase >= T::PHASE_ARMED && resumePhase <= T::PHASE_LANDED;
+  pinMode(PIN_5V_EN, OUTPUT);
+  digitalWrite(PIN_5V_EN, fastResume && (resumeFlags & PF_5V) ? HIGH : LOW);
+  pinMode(PIN_DVR, INPUT);
+  pinMode(PIN_GPIO1_HIGH, OUTPUT);
+  digitalWrite(PIN_GPIO1_HIGH, HIGH);
+  pinMode(PIN_LORA_EN, OUTPUT);
+  digitalWrite(PIN_LORA_EN, HIGH);
+  pinMode(PIN_BUZZER, OUTPUT);
   analogWriteFreq(BUZZER_FREQ_HZ);
   pixels.begin();
-  pixels.setBrightness(NEOPIXEL_BRIGHTNESS);
+  pixels.setBrightness(LED_BRIGHTNESS);
+  pixels.clear();
   pixels.show();
-  Serial.println("[BOOT] buzzer/neopixel init OK");
 
-  Serial.println("[BOOT] GPIO1 high...");
-  pinMode(GPIO1_ALWAYS_HIGH_PIN, OUTPUT);
-  digitalWrite(GPIO1_ALWAYS_HIGH_PIN, HIGH);
-  Serial.println("[BOOT] GPIO1 high OK");
+  Serial.begin(115200);
 
-  constexpr bool DIAG_5V_START_DISABLED = true;
-  Serial.println(DIAG_5V_START_DISABLED ? "[BOOT] 5V rail starting OFF (diagnostic)..." : "[BOOT] 5V rail enable...");
-  pinMode(FIVE_V_SWITCH_PIN, OUTPUT);
-  digitalWrite(FIVE_V_SWITCH_PIN, DIAG_5V_START_DISABLED ? LOW : HIGH);
-  fiveVEnabled = !DIAG_5V_START_DISABLED;
-  delay(20);
-  Serial.println(DIAG_5V_START_DISABLED ? "[BOOT] 5V rail OFF OK - send 5VON to enable" : "[BOOT] 5V rail enable OK");
-
-  Serial.println("[BOOT] LORA_EN high...");
-  pinMode(LORA_EN_PIN, OUTPUT);
-  digitalWrite(LORA_EN_PIN, HIGH);
-  Serial.println("[BOOT] LORA_EN high OK");
-
-  Serial.println("[BOOT] DVR button pad floating (idle)...");
-  setDvrFloating();
-  Serial.println("[BOOT] DVR button pad floating (idle) OK");
-
-  Serial.println("[BOOT] Wire.begin()...");
-  Wire.setSDA(8);
-  Wire.setSCL(9);
+  Wire.setSDA(PIN_SDA);
+  Wire.setSCL(PIN_SCL);
   Wire.begin();
-  Serial.println("[BOOT] Wire.begin() OK");
+  Wire.setTimeout(100, true);  // no I2C call can hang forever
 
-  constexpr uint32_t I2C_TRANSACTION_TIMEOUT_MS = 100;
-  Serial.println("[BOOT] Wire.setTimeout()...");
-  Wire.setTimeout(I2C_TRANSACTION_TIMEOUT_MS, true);
-  Serial.println("[BOOT] Wire.setTimeout() OK");
+  s.flashOK = logBegin();
+  logf("# EEPROM %s, log at %lu", s.flashOK ? "OK" : "NOT FOUND", (unsigned long)logOffset);
 
-  Serial.println("[BOOT] initSensorBoardDevices() (IMU + barometer)...");
-  initSensorBoardDevices();
-  Serial.println("[BOOT] initSensorBoardDevices() done");
-
-  Serial.println("[BOOT] eepromBegin() (external I2C flight-log chip)...");
-  if (!eepromBegin()) {
-    Serial.println(
-        "NOTE: I2C EEPROM not detected (expected if not soldered yet) - "
-        "flight logging disabled.");
-    telemetry.flashOK = false;
-  } else {
-    Serial.print("I2C EEPROM OK, resuming log at offset ");
-    Serial.println(eepromWriteOffset);
-    telemetry.flashOK = true;
+  // A brownout wipes the scratch registers - fall back to the EEPROM copy,
+  // but only for in-flight phases (never re-arm by surprise on the bench).
+  if (!fastResume && s.flashOK) {
+    uint8_t ph, fl;
+    float g;
+    if (loadFlightState(ph, fl, g) && ph >= T::PHASE_BOOST && ph <= T::PHASE_CHUTE) {
+      resumePhase = ph;
+      resumeFlags = fl;
+      resumeGroundPa = g;
+      resumeFlightMs = 0;  // unknown after a power loss
+      fastResume = true;
+      digitalWrite(PIN_5V_EN, (fl & PF_5V) ? HIGH : LOW);
+    }
   }
 
-  Serial.println("[BOOT] GPS UART (Serial1) begin()...");
+  initFuelGauge();
+
   Serial1.setFIFOSize(512);
-  Serial1.setTX(GPS_SERIAL_TX_PIN);
-  Serial1.setRX(GPS_SERIAL_RX_PIN);
+  Serial1.setTX(PIN_GPS_TX);
+  Serial1.setRX(PIN_GPS_RX);
   Serial1.begin(GPS_BAUD);
+  if (!fastResume) {
+    delay(500);
+    configureGPS();  // GPS keeps this config while powered, so skip it on a warm restart
+  }
 
-  Serial.println("Flyfish M10 GPS UART initialized at 115200 baud");
-
-  Serial.println("[BOOT] GPS settle delay (500ms)...");
-  delay(500);
-  Serial.println("[BOOT] GPS settle delay OK");
-
-  Serial.println("Configuring GPS (watch for ACKed/NOT acknowledged below):");
-
-  configureGPSRate();
-  configureGPSProtocol();
-  Serial.println("[BOOT] GPS config handshake done");
-
-  ubxChecksumFailures = 0;
-  ubxValidMessageCount = 0;
-  navPvtValidCount = 0;
-
-  Serial.println("[BOOT] setupRadio()...");
   setupRadio();
-  Serial.println("[BOOT] setupRadio() done");
-
-  Serial.println("[BOOT] boot animation + beep...");
-  startBootAnimation();
-  triggerEventBeep(BEEP_BOOT);
-  Serial.println("[BOOT] boot animation + beep OK");
-
-  Serial.println();
-  Serial.println("Starting telemetry...");
-  Serial.println();
-
-  Serial.println("[BOOT] wdt_begin(1500)...");
-  rp2040.wdt_begin(1500);
-  Serial.println("[BOOT] wdt_begin(1500) OK - watchdog armed");
-
-
-  if (bootWasWatchdogReset) {
-    Serial.print("Rebooted via watchdog. Last checkpoint: ");
-    Serial.print(lastCheckpoint);
-    Serial.print(" (");
-    Serial.print(checkpointName(lastCheckpoint));
-    Serial.println(")");
-  }
-  if (bootWasBrownout) {
-    Serial.println("Reset cause: BROWNOUT (voltage dip power-cycled the chip).");
-  }
-
-  Serial.print("Reset reason: ");
-  Serial.println(resetReasonName(rp2040.getResetReason()));
-
-  {
-    int8_t lastTxPower = lastTxPowerBeforeThisBoot();
-    if (lastTxPower != -128) {
-      Serial.print("Last known TX power before this reset: ");
-      Serial.print(lastTxPower);
-      Serial.println(" dBm");
-    } else {
-      Serial.println(
-          "Last known TX power before this reset: unknown (scratch "
-          "registers didn't survive - likely a genuine power interruption, "
-          "not a watchdog/software reset).");
-    }
-  }
-
-  Serial.println("[BOOT] setup() complete, entering loop()...");
-}
-
-
-void loop() {
-  static uint32_t lastFast = 0;
-  static uint32_t lastStatus = 0;
-  static uint32_t lastOrientation = 0;
-  static uint32_t lastFlashFastLog = 0;
-  static uint32_t lastGPSWarning = 0;
-  static bool wasGPSFix = false;
-  static uint32_t loopEnteredMs = millis();
-
-  setCheckpoint(CP_LOOP_TOP);
-
-  static bool bootAlertsSent = false;
-  if (!bootAlertsSent && (millis() - loopEnteredMs) >= 2000) {
-    bootAlertsSent = true;
-
-    if (bootWasWatchdogReset) {
-      char msg[Telemetry::ALERT_MESSAGE_LEN];
-      snprintf(msg, sizeof(msg), "watchdog reboot, checkpoint=%lu", (unsigned long)lastCheckpoint);
-      sendAlert(Telemetry::ALERT_WATCHDOG_REBOOT, Telemetry::ALERT_CRITICAL, msg);
-    }
-
-    if (bootWasBrownout) {
-      sendAlert(Telemetry::ALERT_BROWNOUT_REBOOT, Telemetry::ALERT_CRITICAL,
-                "brownout reset (voltage dip)");
-    }
-  }
-
-  checkRadioCommands();
-  checkSerialCommands();
-
-  setCheckpoint(CP_RADIO_COMMAND);
-
-  setCheckpoint(CP_UPDATE_GPS);
-  updateGPS();
-  setCheckpoint(CP_UPDATE_IMU);
-  updateIMU();
-  setCheckpoint(CP_UPDATE_BAROMETER);
-  updateBarometer();
-  setCheckpoint(CP_UPDATE_POWER);
-  updatePower();
-  setCheckpoint(CP_UPDATE_FLASH);
-  updateFlash();
-  setCheckpoint(CP_UPDATE_LORA);
-  updateLoRa();
-
-  setCheckpoint(CP_SENSOR_UPDATE);
 
   uint32_t now = millis();
-
-  setCheckpoint(CP_RETRY_CHECK);
-  retryFailedSensorBoardDevices(now);
-  setCheckpoint(CP_I2C_RECOVERY_CHECK);
-  checkI2cBusRecovery();
-  setCheckpoint(CP_RADIO_STUCK_CHECK);
-  checkRadioStuckInTx(now);
-  setCheckpoint(CP_LAUNCH_DETECT);
-  updateLaunchDetect(now);
-  setCheckpoint(CP_RECORDING_ARM);
-  updateRecordingArm(now);
-  setCheckpoint(CP_FIVE_V_AUTOOFF);
-  updateFiveVAutoOff(now);
-  setCheckpoint(CP_DVR_SERVICE);
-  serviceDvrTrigger(now);
-
-  if (telemetry.gpsFix && !wasGPSFix) {
-    triggerEventBeep(BEEP_GPS_LOCK);
-  }
-  wasGPSFix = telemetry.gpsFix;
-
-  setCheckpoint(CP_BUZZER_UPDATE);
-  updateBuzzerBackgroundPattern();
-  updateBuzzer();
-  setCheckpoint(CP_NEOPIXEL_UPDATE);
-  updateNeoPixels();
-
-  constexpr uint32_t RADIO_FIRST_TX_DELAY_MS = 1500;
-  bool safeToSend = radioSafeToSend() && (now - loopEnteredMs) >= RADIO_FIRST_TX_DELAY_MS;
-
-  setCheckpoint(CP_TX_POWER_RAMP);
-  if (telemetry.loraOK) {
-    setLastTxPowerScratch(RF95_TX_POWER_DBM);
+  if (fastResume) {
+    s.warmRestart = true;
+    s.muted = resumeFlags & PF_MUTED;
+    if (resumeFlags & PF_5V) {
+      s.fiveV = false;      // let setFiveV() do the full power-up path
+      setFiveV(true, now);
+    }
+    s.groundPa = resumeGroundPa > 1000.0f ? resumeGroundPa : 0.0f;
+    flight.restore(static_cast<T::FlightPhase>(resumePhase), resumeFlightMs, now);
+    if (resumePhase == T::PHASE_LANDED) landedAtMs = now;
+    if ((resumeFlags & PF_RECORDING) && s.flashOK) {
+      s.recording = true;
+      recordingStartMs = now;
+    }
+    dvrWanted = resumeFlags & PF_DVR;
+    dvrRecording = false;   // the camera lost power during the reset; press record again once it boots
+    logf("# WARM RESTART into phase %u", resumePhase);
+  } else {
+    beep(BEEP_BOOT);
+    for (uint8_t i = 0; i < LED_COUNT; i++) pixels.setPixelColor(i, s.loraOK ? pixels.Color(0, 200, 0) : pixels.Color(255, 110, 0));
+    pixels.show();
   }
 
-  setCheckpoint(CP_SEND_SCHEDULE);
-  if (now - lastFast >= FAST_INTERVAL_MS && safeToSend) {
-    if (sendFastPacket()) {
-      lastFast = now;
+  logf("# Fireball FC ready (protocol v%u). Reset: %s%s", T::PROTOCOL_VERSION,
+       bootWasWatchdog ? "WATCHDOG" : bootWasBrownout ? "BROWNOUT" : "normal",
+       fastResume ? " - resumed flight state" : "");
+
+  rp2040.wdt_begin(WATCHDOG_MS);
+}
+
+// ============================================================== loop
+void loop() {
+  static uint32_t lastFastTx = 0, lastOrientTx = 0, lastStatusTx = 0;
+  static uint32_t lastFastLog = 0, lastOrientLog = 0, lastStatusLog = 0, lastGpsNag = 0;
+  static uint32_t loopStartMs = millis();
+  static bool bootAlertsSent = false, hadFix = false;
+
+  uint32_t now = millis();
+  uint32_t tickStart = now;
+  checkpoint(CP_LOOP);
+
+  checkSerialCommands(now);
+  checkRadioCommands(now);
+
+  checkpoint(CP_GPS);
+  updateGPS(now);
+  checkpoint(CP_IMU);
+  updateIMU(now);
+  checkpoint(CP_BARO);
+  updateBaro(now);
+  checkpoint(CP_POWER);
+  updatePower(now);
+  retrySensors(now);
+  if (Wire.getTimeoutFlag()) {
+    Wire.clearTimeoutFlag();
+    sendAlert(T::ALERT_I2C_BUS_RECOVERED, T::ALERT_WARNING, "I2C bus hang auto-recovered");
+  }
+
+  checkpoint(CP_FLIGHT);
+  flight.update(now);
+  T::EventData ev;
+  while (flight.takeEvent(ev)) onFlightEvent(ev, now);
+
+  checkpoint(CP_RECORDING);
+  updateRecording(now);
+  serviceDvr(now);
+  checkRadioStuck(now);
+  persistToScratch(now);
+
+  checkpoint(CP_UI);
+  if (s.gpsFix && !hadFix && !flight.inFlight()) beep(BEEP_GPS);
+  hadFix = s.gpsFix;
+  updateBuzzerBackground(now);
+  updateBuzzer(now);
+  updateLeds(now);
+
+  // One-time alerts once the radio has had a moment to settle
+  if (!bootAlertsSent && now - loopStartMs >= 2000) {
+    bootAlertsSent = true;
+    char msg[T::ALERT_MESSAGE_LEN];
+    if (s.warmRestart) {
+      snprintf(msg, sizeof msg, "resumed flight, cp=%lu", (unsigned long)bootCheckpoint);
+      sendAlert(T::ALERT_WARM_RESTART, T::ALERT_CRITICAL, msg);
+    } else if (bootWasWatchdog) {
+      snprintf(msg, sizeof msg, "watchdog reboot, cp=%lu", (unsigned long)bootCheckpoint);
+      sendAlert(T::ALERT_WATCHDOG_REBOOT, T::ALERT_CRITICAL, msg);
+    }
+    if (bootWasBrownout) sendAlert(T::ALERT_BROWNOUT_REBOOT, T::ALERT_CRITICAL, "brownout reset (voltage dip)");
+    if (s.fiveV && (!s.imuOK || !s.baroOK)) {
+      snprintf(msg, sizeof msg, "sensor fault: imu=%d baro=%d", s.imuOK, s.baroOK);
+      sendAlert(T::ALERT_SENSOR_FAULT, T::ALERT_CRITICAL, msg);
     }
   }
 
-  if (now - lastStatus >= STATUS_INTERVAL_MS && safeToSend) {
-    if (sendStatusPacket()) {
-      lastStatus = now;
+  // ---- flight log ----
+  const Rates& r = RATES[flight.phase() < 7 ? flight.phase() : 0];
+  uint8_t pkt[T::MAX_PACKET_SIZE];
+  if (s.recording) {
+    if (r.fastLog && now - lastFastLog >= r.fastLog) {
+      lastFastLog = now;
+      logPacket(pkt, buildFast(pkt, seqFastLog++, now), now);
+    }
+    if (r.orientLog && s.imuOK && now - lastOrientLog >= r.orientLog) {
+      lastOrientLog = now;
+      logPacket(pkt, buildOrientation(pkt, seqOrientLog++, now), now);
+    }
+    if (r.statusLog && now - lastStatusLog >= r.statusLog) {
+      lastStatusLog = now;
+      logPacket(pkt, buildStatus(pkt, seqStatusLog++, now), now);
     }
   }
 
-  if (now - lastOrientation >= ORIENTATION_INTERVAL_MS && safeToSend) {
-    if (sendOrientationPacket()) {
-      lastOrientation = now;
+  // ---- telemetry: at most one packet per loop, most important first ----
+  if (now - loopStartMs >= 1500 && radioReady(now)) {
+    if (eventCount) {
+      QueuedEvent& e = eventQueue[eventHead];
+      if (transmit(e.buf, T::EVENT_PACKET_SIZE) && --e.sendsLeft == 0) {
+        eventHead = (eventHead + 1) % 4;
+        eventCount--;
+      }
+    } else if (r.fastTx && now - lastFastTx >= r.fastTx) {
+      if (transmit(pkt, buildFast(pkt, seqFast, now))) { lastFastTx = now; seqFast++; }
+    } else if (r.orientTx && s.imuOK && now - lastOrientTx >= r.orientTx) {
+      if (transmit(pkt, buildOrientation(pkt, seqOrient, now))) { lastOrientTx = now; seqOrient++; }
+    } else if (r.statusTx && now - lastStatusTx >= r.statusTx) {
+      if (transmit(pkt, buildStatus(pkt, seqStatus, now))) { lastStatusTx = now; seqStatus++; }
     }
   }
 
-  if (now - lastFlashFastLog >= FLASH_FAST_LOG_INTERVAL_MS) {
-    lastFlashFastLog = now;
-    logFastSampleToFlash();
-  }
-
-  if (now - lastGPSWarning >= 5000) {
-    lastGPSWarning = now;
-
-    if (ubxBytesReceived < 10) {
-      Serial.println(
-          "WARNING: No GPS data received at all. Check that the GPS "
-          "module is plugged in, wired to GPIO12/GPIO13, and configured "
-          "for 115200 baud.");
-    } else if (ubxValidMessageCount == 0) {
-      Serial.print("WARNING: Receiving bytes but zero valid UBX messages since boot config (");
-      Serial.print(ubxChecksumFailures);
-      Serial.println(
-          " checksum failures). This means garbled data, not \"no fix\" - "
-          "almost always a baud rate mismatch or noisy/loose wiring, not a "
-          "sky-view problem.");
-    } else if (navPvtValidCount == 0) {
-      Serial.print("WARNING: ");
-      Serial.print(ubxValidMessageCount);
-      Serial.print(" other UBX message(s) validated fine, but zero NAV-PVT (");
-      Serial.print(ubxChecksumFailures);
-      Serial.println(
-          " checksum failures). The link/protocol works, but position "
-          "messages specifically aren't coming through - not a sky-view "
-          "issue, something is wrong with the NAV-PVT enable or its "
-          "larger 92-byte frames specifically.");
-    } else if (!telemetry.gpsFix) {
-      Serial.print("GPS: link OK (");
-      Serial.print(navPvtValidCount);
-      Serial.print(" NAV-PVT ok, ");
-      Serial.print(ubxChecksumFailures);
-      Serial.print(" checksum failures so far), ");
-      Serial.print(telemetry.gpsSatellites);
-      Serial.println(
-          " satellites, but no 3D fix yet - needs clearer sky view. "
-          "Lat/lon hold the last known-good position until this clears.");
-    }
+  if (!flight.inFlight() && now - lastGpsNag >= 10000) {
+    lastGpsNag = now;
+    if (ubxBytes < 10) logf("# GPS: no data (check GPS wiring on GPIO12/13, 115200 baud)");
+    else if (ubxValid == 0) logf("# GPS: data but no valid UBX (baud mismatch / noise), %lu checksum fails", (unsigned long)ubxCkFail);
+    else if (!s.gpsFix) logf("# GPS: link OK, %u sats, no 3D fix yet", s.sats);
   }
 
   rp2040.wdt_reset();
+
+  // Sleep out the rest of the tick (delay() = sleep_ms(): the core idles in WFE).
+  uint32_t tick = flight.armedOrFlying() ? TICK_ACTIVE_MS : TICK_IDLE_MS;
+  uint32_t spent = millis() - tickStart;
+  if (spent < tick) delay(tick - spent);
 }

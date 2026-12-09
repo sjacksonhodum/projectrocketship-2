@@ -1,0 +1,1515 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRS-2 Ground Station</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<script src="vendor/leaflet.js"></script>
+<script src="vendor/three.min.js"></script>
+<style>
+:root {
+  --bg: #0b0d10;
+  --panel: #12151a;
+  --head: #171b21;
+  --line: #242a32;
+  --line2: #2f363f;
+  --text: #d5dae0;
+  --dim: #7b848f;
+  --faint: #49515b;
+  --ok: #46b15a;
+  --warn: #e3a52a;
+  --bad: #e5484d;
+  --act: #3ea6dd;
+  --off: #50575f;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 12px/1.35 var(--sans); }
+body { overflow: hidden; }
+button, input, select { font: inherit; color: inherit; }
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+[hidden] { display: none !important; }
+
+#app { display: grid; grid-template-rows: 34px 28px minmax(0, 1fr); height: 100vh; }
+
+/* ---------- top bar ---------- */
+#top { display: flex; align-items: stretch; background: var(--head); border-bottom: 1px solid var(--line); }
+#top .cell { display: flex; align-items: center; gap: 7px; padding: 0 12px; border-right: 1px solid var(--line); white-space: nowrap; }
+#top .brand { font-weight: 700; letter-spacing: 0.01em; }
+#top .brand small { font-weight: 400; color: var(--dim); margin-left: 6px; }
+#top .k { color: var(--dim); }
+#top .spacer { flex: 1; border-right: 1px solid var(--line); }
+#top .btns { gap: 6px; border-right: 0; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--off); flex: none; }
+.dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+.bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; }
+.bars i { width: 3px; background: var(--faint); }
+.bars i:nth-child(1) { height: 4px; } .bars i:nth-child(2) { height: 7px; } .bars i:nth-child(3) { height: 10px; } .bars i:nth-child(4) { height: 12px; }
+.bars.l1 i:nth-child(-n+1), .bars.l2 i:nth-child(-n+2), .bars.l3 i:nth-child(-n+3), .bars.l4 i:nth-child(-n+4) { background: var(--text); }
+#recCell { min-width: 132px; justify-content: center; font-weight: 700; font-family: var(--mono); }
+#recCell.rec { background: #1d3322; color: #8fe39d; }
+#recCell.norec { color: var(--bad); }
+#recCell.norec.blink { background: var(--bad); color: #160708; }
+
+.b {
+  height: 24px; padding: 0 10px; border: 1px solid var(--line2); border-radius: 3px;
+  background: #1e232a; cursor: pointer; white-space: nowrap;
+}
+.b:hover:not(:disabled) { background: #262c34; border-color: #3d454f; }
+.b:active:not(:disabled) { background: #2d343d; }
+.b:disabled { color: var(--faint); cursor: default; }
+.b.on { background: #2a3440; border-color: #4a5a6c; }
+.b.sm { height: 20px; padding: 0 7px; font-size: 11px; }
+.b.primary { background: #2f4a63; border-color: #3f6283; }
+.b.primary:hover:not(:disabled) { background: #365673; }
+.b.danger { color: #f0a3a5; }
+select.b { padding: 0 4px; }
+.seg { display: inline-flex; }
+.seg .b { border-radius: 0; margin-left: -1px; }
+.seg .b:first-child { border-radius: 3px 0 0 3px; margin-left: 0; }
+.seg .b:last-child { border-radius: 0 3px 3px 0; }
+
+/* ---------- phase strip ---------- */
+#phases { display: grid; grid-template-columns: repeat(7, 1fr); border-bottom: 1px solid var(--line); background: var(--panel); }
+#phases div { display: flex; align-items: baseline; gap: 8px; padding: 0 10px; border-right: 1px solid var(--line); color: var(--faint); line-height: 27px; white-space: nowrap; overflow: hidden; }
+#phases div b { font-weight: 600; }
+#phases div span { font-family: var(--mono); font-size: 11px; }
+#phases div.done { color: var(--dim); }
+#phases div.done b { color: var(--text); }
+#phases div.now { background: #24303b; color: var(--text); box-shadow: inset 0 -2px 0 var(--act); }
+#phases div.now.armed { background: #3a1d1f; box-shadow: inset 0 -2px 0 var(--bad); }
+
+/* ---------- panels ---------- */
+#main {
+  display: grid; gap: 1px; background: var(--line); min-height: 0;
+  grid-template-columns: 290px 280px minmax(0, 1fr) minmax(0, 1.15fr);
+  grid-template-rows: minmax(0, 37fr) minmax(0, 33fr) minmax(0, 30fr);
+  grid-template-areas:
+    "tele veh att map"
+    "tele veh gra gra"
+    "tele veh cmd log";
+}
+.panel { background: var(--panel); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ph { height: 24px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 9px; background: var(--head); border-bottom: 1px solid var(--line); }
+.ph h2 { margin: 0; font-size: 12px; font-weight: 600; color: #b9c1ca; }
+.ph .r { margin-left: auto; display: flex; gap: 4px; align-items: center; }
+.ph .note { color: var(--dim); font-size: 11px; }
+.pb { flex: 1; min-height: 0; position: relative; }
+
+/* ---------- telemetry list ---------- */
+#tele .pb { overflow-y: auto; padding: 2px 0 8px; }
+.sec { padding: 4px 10px 1px; color: var(--dim); font-weight: 600; font-size: 11px; display: flex; gap: 6px; align-items: center; }
+.sec::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.kv { display: grid; grid-template-columns: minmax(0, 1fr) auto 34px; gap: 6px; padding: 0 10px; align-items: baseline; line-height: 15px; }
+.kv span { color: #a5adb6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kv b { font-family: var(--mono); font-variant-numeric: tabular-nums; font-weight: 500; text-align: right; white-space: nowrap; }
+.kv i { font-style: normal; color: var(--dim); font-size: 11px; }
+.kv b.ok { color: var(--ok); } .kv b.warn { color: var(--warn); } .kv b.bad { color: var(--bad); } .kv b.dim { color: var(--faint); }
+.kv.sub span { padding-left: 10px; color: var(--dim); }
+.flags { display: grid; grid-template-columns: 1fr 1fr; gap: 0 8px; padding: 1px 10px; line-height: 15px; }
+.flag { display: flex; align-items: center; gap: 6px; color: #a5adb6; }
+.flag i { width: 9px; height: 9px; flex: none; background: var(--off); }
+.flag.y i { background: var(--ok); } .flag.n i { background: var(--bad); } .flag.a i { background: var(--act); } .flag.w i { background: var(--warn); }
+.stale-data .kv b, .stale-data .flag { opacity: 0.5; }
+
+/* ---------- vehicle ---------- */
+#veh .pb { display: flex; flex-direction: column; }
+#rocketWrap { flex: 1; min-height: 0; display: flex; justify-content: center; padding: 4px 0 0; }
+#rocket { height: 100%; max-width: 100%; }
+#rocket text { font-family: var(--mono); }
+#armBox { flex: none; border-top: 1px solid var(--line); padding: 8px 10px; display: grid; gap: 7px; }
+#btnArm {
+  height: 38px; border-radius: 3px; cursor: pointer; font-weight: 700; letter-spacing: 0.06em;
+  border: 1px solid #8c2c30; background: #4a1a1d; color: #ffd9da;
+}
+#btnArm:hover:not(:disabled) { background: #5a2023; }
+#btnArm.disarm { border-color: #2e6b3a; background: #173322; color: #cdf3d5; }
+#btnArm:disabled { border-color: var(--line2); background: #1a1e24; color: var(--faint); cursor: default; }
+#checks { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; font-size: 11px; }
+#checks div { display: flex; gap: 5px; align-items: center; color: #a5adb6; white-space: nowrap; overflow: hidden; }
+#checks div i { width: 8px; height: 8px; flex: none; background: var(--off); }
+#checks div.y i { background: var(--ok); } #checks div.n i { background: var(--bad); }
+#checks div em { font-style: normal; color: var(--dim); margin-left: auto; font-family: var(--mono); }
+#evBox { flex: none; border-top: 1px solid var(--line); max-height: 150px; overflow: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: 2px 8px; text-align: right; white-space: nowrap; font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 11px; }
+th { font-family: var(--sans); color: var(--dim); font-weight: 600; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--panel); }
+th:first-child, td:first-child { text-align: left; font-family: var(--sans); }
+td { border-bottom: 1px solid #1a1f25; }
+
+/* ---------- attitude ---------- */
+#att canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+#att canvas:active { cursor: grabbing; }
+.overlay { position: absolute; left: 8px; top: 6px; pointer-events: none; font-family: var(--mono); font-size: 11px; line-height: 1.5; color: #c3cad2; text-shadow: 0 0 3px #000; }
+.overlay .d { color: var(--dim); }
+
+/* ---------- map ---------- */
+#map { position: absolute; inset: 0; background: #1a1d21; }
+#mapInfo {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 500;
+  background: rgba(12, 14, 17, 0.88); border-top: 1px solid var(--line);
+  padding: 3px 8px; font-family: var(--mono); font-size: 11px; display: flex; gap: 14px; align-items: center; cursor: default;
+}
+#mapInfo .d { color: var(--dim); }
+#mapInfo #mapCoords { cursor: copy; }
+.leaflet-container { font: 11px var(--sans); background: #1a1d21; }
+.leaflet-control-attribution { background: rgba(12,14,17,0.7) !important; color: #8b939c !important; margin-bottom: 21px !important; }
+.leaflet-control-attribution a { color: #a9b3bd !important; }
+.leaflet-bar a { background: #1e232a !important; color: var(--text) !important; border-color: var(--line2) !important; }
+.leaflet-tooltip { background: #12151a; color: var(--text); border: 1px solid var(--line2); font-family: var(--mono); font-size: 11px; box-shadow: none; }
+.leaflet-tooltip::before { display: none; }
+
+/* ---------- graphs ---------- */
+#gra .pb { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--line); }
+#gra canvas { width: 100%; height: 100%; display: block; background: var(--panel); }
+
+/* ---------- commands ---------- */
+#cmd .pb { overflow-y: auto; padding: 6px 10px; display: grid; align-content: start; gap: 5px; }
+.crow { display: grid; grid-template-columns: 92px 1fr 1fr; gap: 5px; align-items: center; }
+.crow > span { color: var(--dim); }
+.crow .b { width: 100%; }
+#console { display: grid; grid-template-columns: 92px 1fr auto; gap: 5px; align-items: center; }
+#console span { color: var(--dim); }
+#console input { height: 24px; background: #0e1115; border: 1px solid var(--line2); border-radius: 3px; padding: 0 7px; font-family: var(--mono); font-size: 11px; }
+
+/* ---------- log ---------- */
+#log .pb { overflow-y: auto; font-family: var(--mono); font-size: 11px; padding: 4px 0; }
+.ln { display: grid; grid-template-columns: 62px 44px 1fr; gap: 6px; padding: 0 8px; }
+.ln .t { color: var(--faint); }
+.ln .s { color: var(--dim); }
+.ln.ok .s { color: var(--ok); } .ln.warn .s, .ln.warn .m { color: var(--warn); } .ln.bad .s, .ln.bad .m { color: #ff8a8d; } .ln.cmd .s { color: var(--act); }
+
+.empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--faint); text-align: center; padding: 20px; pointer-events: none; }
+
+@media (max-width: 1180px), (max-height: 640px) {
+  body { overflow: auto; }
+  #app { height: auto; }
+  #main { grid-template-columns: 1fr 1fr; grid-template-rows: none; grid-auto-rows: minmax(340px, auto);
+    grid-template-areas: "veh att" "veh map" "tele gra" "tele gra" "cmd log"; }
+  #gra .pb { grid-template-columns: 1fr; grid-auto-rows: 200px; }
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <div class="cell brand">PRS-2 Ground Station<small>Fireball FC</small></div>
+    <div class="cell"><span class="dot" id="linkDot"></span><span id="linkText">Disconnected</span></div>
+    <div class="cell"><span class="bars" id="bars"><i></i><i></i><i></i><i></i></span><span class="num" id="rssiText">--- dBm</span></div>
+    <div class="cell"><span class="k">Rate</span><span class="num" id="rateText">0.0/s</span></div>
+    <div class="cell"><span class="k">Last</span><span class="num" id="ageText">--</span></div>
+    <div class="cell norec" id="recCell">NOT RECORDING</div>
+    <div class="cell"><span class="k">UTC</span><span class="num" id="utcText">--:--:--</span></div>
+    <div class="spacer"></div>
+    <div class="cell btns">
+      <button class="b primary" id="btnConnect">Connect</button>
+      <button class="b" id="btnDemo" title="Plays a simulated PRS2 flight">Demo</button>
+      <select class="b" id="demoSpeed" hidden title="Demo speed"><option value="1">1x</option><option value="4" selected>4x</option><option value="10">10x</option></select>
+      <button class="b" id="btnSave" disabled title="Save every line received this session (open it in flight_log_viewer.html)">Save session</button>
+    </div>
+  </div>
+
+  <div id="phases"></div>
+
+  <div id="main">
+    <section class="panel" id="tele" style="grid-area: tele">
+      <div class="ph"><h2>Telemetry</h2><span class="r note" id="teleNote"></span></div>
+      <div class="pb" id="teleBody"></div>
+    </section>
+
+    <section class="panel" id="veh" style="grid-area: veh">
+      <div class="ph"><h2>Vehicle</h2><span class="r note num" id="clock">T+ --:--.-</span></div>
+      <div class="pb">
+        <div id="rocketWrap"><svg id="rocket" viewBox="0 0 440 760" role="img" aria-label="Vehicle system status"></svg></div>
+        <div id="armBox">
+          <button id="btnArm" disabled>ARM</button>
+          <div id="checks"></div>
+        </div>
+        <div id="evBox">
+          <table><thead><tr><th>Event</th><th>T+</th><th>Alt ft</th><th>ft/s</th><th>Src</th></tr></thead><tbody id="evRows"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="att" style="grid-area: att">
+      <div class="ph"><h2>Attitude</h2><span class="r note">drag to orbit · double-click to reset</span></div>
+      <div class="pb">
+        <canvas id="three"></canvas>
+        <div class="overlay" id="attText"></div>
+        <div class="empty" id="attEmpty">No orientation data</div>
+      </div>
+    </section>
+
+    <section class="panel" id="mapP" style="grid-area: map">
+      <div class="ph"><h2>Track</h2>
+        <div class="r">
+          <span class="seg" id="layerSeg"><button class="b sm on" data-layer="osm">Map</button><button class="b sm" data-layer="dark">Dark</button><button class="b sm" data-layer="sat">Satellite</button></span>
+          <button class="b sm on" id="btnFollow" title="Keep the rocket centred">Follow</button>
+          <button class="b sm" id="btnMe" title="Show your position and the distance to the rocket">Me</button>
+          <button class="b sm" id="btnClearTrack">Clear</button>
+        </div>
+      </div>
+      <div class="pb">
+        <div id="map"></div>
+        <div id="mapInfo"><span id="mapCoords" title="Click to copy">No GPS fix</span><span id="mapExtra" class="d"></span><span style="margin-left:auto" class="d" id="mapHover"></span></div>
+      </div>
+    </section>
+
+    <section class="panel" id="gra" style="grid-area: gra">
+      <div class="ph"><h2>Graphs</h2>
+        <div class="r"><span class="seg" id="winSeg"><button class="b sm on" data-win="auto" title="Whole flight once launched, otherwise recent data">Auto</button><button class="b sm" data-win="30">30 s</button><button class="b sm" data-win="120">2 min</button><button class="b sm" data-win="all">All</button></span></div>
+      </div>
+      <div class="pb"><canvas id="gAlt"></canvas><canvas id="gAcc"></canvas><canvas id="gGyro"></canvas></div>
+    </section>
+
+    <section class="panel" id="cmd" style="grid-area: cmd">
+      <div class="ph"><h2>Commands</h2><span class="r note" id="cmdNote"></span></div>
+      <div class="pb">
+        <div class="crow"><span>5V rail</span><button class="b" data-cmd="7">On</button><button class="b" data-cmd="8">Off</button></div>
+        <div class="crow"><span>Recording</span><button class="b" data-cmd="2">Start</button><button class="b" data-cmd="3">Stop</button></div>
+        <div class="crow"><span>Calibrate</span><button class="b" data-cmd="4" title="Rocket must be standing upright">IMU (upright)</button><button class="b" data-cmd="5">Zero altitude</button></div>
+        <div class="crow"><span>Buzzer</span><button class="b" data-cmd="9">Mute</button><button class="b" data-cmd="10">Unmute</button></div>
+        <div class="crow"><span>Flight log</span><button class="b" id="btnDump" disabled title="Rocket connected by USB">Download</button><button class="b danger" data-cmd="1">Clear…</button></div>
+        <div class="crow"><span>Camera</span><button class="b" data-cmd="11" title="Presses the DVR button once">Press button</button><span></span></div>
+        <div id="console" hidden><span>USB console</span><input id="conIn" placeholder="STATUS" autocomplete="off" spellcheck="false"><button class="b" id="conSend">Send</button></div>
+      </div>
+    </section>
+
+    <section class="panel" id="log" style="grid-area: log">
+      <div class="ph"><h2>Log</h2><div class="r"><button class="b sm" id="btnClearLog">Clear</button></div></div>
+      <div class="pb" id="logBody"></div>
+    </section>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------ protocol (shared/packet.h, v2)
+  const VERSION = 2;
+  const T = { FAST: 1, STATUS: 2, ORIENT: 3, COMMAND: 4, ACK: 5, ALERT: 6, EVENT: 7 };
+  const SIZE = { 1: 44, 2: 32, 3: 22, 4: 14, 5: 12, 6: 46, 7: 24 };
+  const ST = { REC: 1, V5: 2, FIX: 4, GPS: 8, BARO: 16, IMU: 32, FLASH: 64, LORA: 128 };
+  const F2 = { GAUGE: 1, ARMED: 2, MUTED: 4, WARM: 8, FULL: 16, CAM: 32 };
+  const PH = { IDLE: 0, ARMED: 1, BOOST: 2, COAST: 3, DESCENT: 4, CHUTE: 5, LANDED: 6 };
+  const PHASE_NAMES = ["Idle", "Armed", "Boost", "Coast", "Descent", "Chute", "Landed"];
+  const EVENT_NAMES = { 2: "Launch", 3: "Burnout", 4: "Apogee", 5: "Chute", 6: "Landed" };
+  const REASONS = ["accel", "baro", "timer", "cmd", "abort"];
+  const CMD = { 1: "Clear log", 2: "Start recording", 3: "Stop recording", 4: "Calibrate IMU", 5: "Zero altitude",
+    7: "5V on", 8: "5V off", 9: "Mute buzzer", 10: "Unmute buzzer", 11: "Camera button", 12: "Arm", 13: "Disarm" };
+  const ACK = ["applied", "refused", "ignored", "unknown command", "refused - in flight"];
+  const FT = 3.28084;
+
+  function crc16(b, n) {
+    let c = 0xFFFF;
+    for (let i = 0; i < n; i++) {
+      c ^= b[i] << 8;
+      for (let k = 0; k < 8; k++) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF;
+    }
+    return c;
+  }
+  const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+  const i16 = (b, o) => { const v = u16(b, o); return v > 0x7FFF ? v - 0x10000 : v; };
+  const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+  const i32 = (b, o) => u32(b, o) | 0;
+  const i8 = (v) => (v > 127 ? v - 256 : v);
+
+  function decode(b) {
+    if (b.length < 6) return { bad: "short" };
+    if (b[0] !== 0xA5 || b[1] !== 0x5A) return { bad: "magic" };
+    if (b[2] !== VERSION) return { bad: "version" };
+    const type = b[3];
+    if (!SIZE[type]) return { bad: "type" };
+    if (SIZE[type] !== b.length) return { bad: "length" };
+    if (crc16(b, b.length - 2) !== u16(b, b.length - 2)) return { bad: "crc" };
+    const d = { type, seq: u16(b, 4), ts: u32(b, 6) };
+    switch (type) {
+      case T.FAST:
+        Object.assign(d, {
+          lat: i32(b, 10) / 1e6, lon: i32(b, 14) / 1e6, altM: i16(b, 18) / 10,
+          ax: i16(b, 20) / 1000, ay: i16(b, 22) / 1000, az: i16(b, 24) / 1000,
+          gx: i16(b, 26) / 100, gy: i16(b, 28) / 100, gz: i16(b, 30) / 100,
+          pressure: u32(b, 32), status: b[36], sats: b[37], phase: b[38], flags2: b[39], vsMs: i16(b, 40) / 10,
+        });
+        d.g = Math.hypot(d.ax, d.ay, d.az);
+        break;
+      case T.STATUS:
+        Object.assign(d, { battMv: u16(b, 10), flashPct: u16(b, 12), rssi: i8(b[14]), snr: i8(b[15]), sats: b[16],
+          status: b[17], flashBytes: u32(b, 18), flashErrors: u32(b, 22), unix: u32(b, 26) });
+        break;
+      case T.ORIENT:
+        Object.assign(d, { qw: i16(b, 10) / 1e4, qx: i16(b, 12) / 1e4, qy: i16(b, 14) / 1e4, qz: i16(b, 16) / 1e4,
+          converged: ((b[18] >> 6) & 3) >= 3 });
+        break;
+      case T.ACK:
+        d.ts = undefined;
+        Object.assign(d, { ackedSeq: u16(b, 6), cmd: b[8], result: b[9] });
+        break;
+      case T.ALERT: {
+        let m = "";
+        for (let i = 12; i < 44 && b[i]; i++) m += String.fromCharCode(b[i]);
+        Object.assign(d, { code: b[10], severity: b[11], message: m });
+        break;
+      }
+      case T.EVENT:
+        Object.assign(d, { phase: b[10], reason: b[11], altM: i16(b, 12) / 10, maxAltM: i16(b, 14) / 10,
+          peakG: u16(b, 16) / 100, vsMs: i16(b, 18) / 10, flightS: u16(b, 20) / 10 });
+        break;
+    }
+    return d;
+  }
+
+  function buildCommand(seq, cmd, param) {
+    const b = new Uint8Array(14);
+    b[0] = 0xA5; b[1] = 0x5A; b[2] = VERSION; b[3] = T.COMMAND;
+    b[4] = seq & 0xFF; b[5] = seq >> 8; b[6] = cmd; b[7] = 0;
+    const p = (param || 0) >>> 0;
+    b[8] = p & 0xFF; b[9] = (p >> 8) & 0xFF; b[10] = (p >> 16) & 0xFF; b[11] = (p >>> 24) & 0xFF;
+    const c = crc16(b, 12);
+    b[12] = c & 0xFF; b[13] = c >> 8;
+    return b;
+  }
+  const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0").toUpperCase()).join("");
+
+  // ------------------------------------------------------------ state
+  const S = {
+    mode: null,                 // "gs" | "fc" | "demo"
+    fast: null, status: null, orient: null,
+    lastRx: 0, rx: [],
+    rssi: null, snr: null,
+    stats: { good: 0, byType: {}, bad: 0, why: {}, gaps: 0, resets: 0, lastBad: "" },
+    lastSeq: {},
+    flight: null,
+    hist: [],                   // one entry per FAST packet
+    tsOff: 0, lastT: null,      // rocket clock -> continuous graph time (survives FC resets)
+    raw: [],
+    pending: new Map(), seq: Math.floor(Math.random() * 60000),
+    fix: null, fixAt: 0, me: null,
+  };
+  const newFlight = () => ({ ev: {}, launchTs: null, launchT: null, maxAltM: 0, peakG: 0 });
+  S.flight = newFlight();
+  const $ = (id) => document.getElementById(id);
+  const now = () => performance.now();
+
+  // ------------------------------------------------------------ log panel
+  function log(src, text, kind) {
+    const box = $("logBody");
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+    const d = document.createElement("div");
+    d.className = "ln " + (kind || "");
+    const t = new Date();
+    d.innerHTML = '<span class="t">' + t.toTimeString().slice(0, 8) + '</span><span class="s"></span><span class="m"></span>';
+    d.children[1].textContent = src;
+    d.children[2].textContent = text;
+    box.appendChild(d);
+    while (box.children.length > 400) box.firstChild.remove();
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  // ------------------------------------------------------------ serial
+  let port = null, writer = null, reader = null, dump = null;
+
+  async function connect() {
+    if (S.mode === "demo") stopDemo();
+    if (port) return disconnect();
+    if (!("serial" in navigator)) { log("SYS", "Web Serial needs Chrome or Edge", "bad"); return; }
+    try {
+      port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 115200 });
+    } catch (e) {
+      port = null;
+      if (e.name !== "NotFoundError") log("SYS", "Could not open port: " + e.message, "bad");
+      return;
+    }
+    writer = port.writable.getWriter();
+    resetSession();
+    $("btnConnect").textContent = "Disconnect";
+    log("SYS", "Port open, identifying device", "");
+    readLoop();
+    send("PING");
+    setTimeout(() => { if (port && !S.mode) { S.mode = "gs"; log("SYS", "No reply to PING - assuming ground station", "warn"); } }, 2000);
+  }
+
+  async function disconnect() {
+    try { if (reader) await reader.cancel(); } catch (e) {}
+    try { if (writer) writer.releaseLock(); } catch (e) {}
+    try { if (port) await port.close(); } catch (e) {}
+    port = writer = reader = null;
+    S.mode = null;
+    $("btnConnect").textContent = "Connect";
+    log("SYS", "Disconnected", "warn");
+  }
+
+  async function readLoop() {
+    const dec = new TextDecoder();
+    let buf = "";
+    try {
+      reader = port.readable.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (line) onLine(line);
+        }
+        if (buf.length > 4096) buf = "";
+      }
+    } catch (e) {
+      log("SYS", "Serial error: " + e.message, "bad");
+    } finally {
+      try { reader.releaseLock(); } catch (e) {}
+      reader = null;
+    }
+    if (port) disconnect();
+  }
+
+  function send(text) {
+    if (!writer) return false;
+    writer.write(new TextEncoder().encode(text + "\n")).catch((e) => log("SYS", "Write failed: " + e.message, "bad"));
+    return true;
+  }
+
+  function onLine(line) {
+    if (S.raw.length < 500000) S.raw.push(line);
+    $("btnSave").disabled = false;
+    if (dump) { dumpLine(line); return; }
+    if (line[0] === "#") {
+      if (line.startsWith("# GS PONG")) { S.mode = "gs"; log("SYS", "Ground station connected", "ok"); }
+      else if (line.startsWith("# FC PONG")) { S.mode = "fc"; send("RAWON"); log("SYS", "Flight computer connected over USB", "ok"); }
+      else if (S.mode === "fc" && !/^# (ALERT|PHASE|GPS|raw stream)/.test(line)) log("FC", line.slice(2), "");
+      return;
+    }
+    const h = line.replace(/\s+/g, "");
+    if (!/^[0-9A-Fa-f]+$/.test(h) || h.length % 2) { countBad("text", line); return; }
+    const b = new Uint8Array(h.length / 2);
+    for (let i = 0; i < b.length; i++) b[i] = parseInt(h.substr(i * 2, 2), 16);
+    const d = decode(b);
+    if (d.bad) { countBad(d.bad, line); return; }
+    onPacket(d);
+  }
+
+  function countBad(why, line) {
+    S.stats.bad++;
+    S.stats.why[why] = (S.stats.why[why] || 0) + 1;
+    S.stats.lastBad = why + ": " + line.slice(0, 40);
+  }
+
+  function checkSeq(type, seq) {
+    const prev = S.lastSeq[type];
+    if (prev !== undefined) {
+      const gap = (seq - ((prev + 1) & 0xFFFF)) & 0xFFFF;
+      if (gap > 0 && gap < 1000) S.stats.gaps += gap;
+      else if (gap >= 1000 && seq !== prev) S.stats.resets++;
+    }
+    S.lastSeq[type] = seq;
+  }
+
+  // ------------------------------------------------------------ packets
+  function onPacket(d) {
+    const t = now();
+    S.stats.good++;
+    S.stats.byType[d.type] = (S.stats.byType[d.type] || 0) + 1;
+    S.lastRx = t;
+    S.rx.push(t);
+    if (d.type <= T.ORIENT) checkSeq(d.type, d.seq);
+    switch (d.type) {
+      case T.FAST: onFast(d, t); break;
+      case T.STATUS:
+        S.status = d;
+        if (d.rssi !== -127) { S.rssi = d.rssi; S.snr = d.snr; }
+        break;
+      case T.ORIENT: S.orient = d; att.target(d); break;
+      case T.ACK: onAck(d); break;
+      case T.ALERT: log("ALERT", d.message, ["", "warn", "bad"][d.severity] || ""); break;
+      case T.EVENT: onEvent(d, t); break;
+    }
+  }
+
+  // Graph time follows the rocket's own clock (so demo speed and radio jitter
+  // don't distort it); if the FC restarts and its clock jumps back, stay continuous.
+  function rocketT(ts) {
+    let t = ts / 1000 + S.tsOff;
+    if (S.lastT !== null && t < S.lastT - 1) { S.tsOff += S.lastT - t; t = S.lastT; }
+    return t;
+  }
+
+  function onFast(d, t) {
+    const prev = S.fast;
+    const rt = rocketT(d.ts);
+    S.lastT = rt;
+    S.fast = d;
+    if (prev && prev.phase !== d.phase) {
+      if (d.phase <= PH.ARMED && S.flight.ev[PH.BOOST]) { S.flight = newFlight(); trk.newFlight(); }
+      log("PHASE", PHASE_NAMES[d.phase] || "?", d.phase >= PH.BOOST ? "ok" : "");
+    }
+    if (d.phase >= PH.BOOST && d.phase <= PH.LANDED) {
+      if (!S.flight.ev[d.phase]) S.flight.ev[d.phase] = { phase: d.phase, ts: d.ts, altM: d.altM, vsMs: d.vsMs, reason: null, approx: true };
+      if (S.flight.launchTs === null) { S.flight.launchTs = d.ts; S.flight.launchT = rt; }
+      S.flight.maxAltM = Math.max(S.flight.maxAltM, d.altM);
+      S.flight.peakG = Math.max(S.flight.peakG, d.g);
+    }
+    const hasFix = (d.status & ST.FIX) && Math.abs(d.lat) >= 1 && Math.abs(d.lon) >= 1;
+    if (hasFix) { S.fix = { lat: d.lat, lon: d.lon }; S.fixAt = t; trk.point(d); }
+    S.hist.push({ t: rt, alt: d.altM * FT, vs: d.vsMs * FT, ax: d.ax, ay: d.ay, az: d.az, g: d.g,
+      gx: d.gx, gy: d.gy, gz: d.gz, imu: !!(d.status & ST.IMU), phase: d.phase });
+    if (S.hist.length > 40000) S.hist.splice(0, 10000);
+  }
+
+  function onEvent(d, t) {
+    if (d.phase <= PH.ARMED) {
+      if (d.reason === 4) log("PHASE", "False launch (bump?) - back to armed", "warn");
+      return;
+    }
+    const e = S.flight.ev[d.phase];
+    if (e && !e.approx && e.ts === d.ts) return;   // sent twice
+    S.flight.ev[d.phase] = Object.assign({ approx: false }, d);
+    if (d.phase === PH.BOOST || S.flight.launchTs === null) {
+      S.flight.launchTs = d.ts - d.flightS * 1000;
+      S.flight.launchT = d.ts / 1000 + S.tsOff - d.flightS;
+    }
+    S.flight.maxAltM = Math.max(S.flight.maxAltM, d.maxAltM);
+    S.flight.peakG = Math.max(S.flight.peakG, d.peakG);
+    log("EVENT", EVENT_NAMES[d.phase] + "  T+" + d.flightS.toFixed(1) + " s  " + Math.round(d.altM * FT) + " ft  (" + REASONS[d.reason] + ")", "ok");
+    if (d.phase === PH.LANDED && S.fix) trk.landed(S.fix);
+  }
+
+  // ------------------------------------------------------------ commands
+  function command(cmd) {
+    if (S.mode === "demo") return demoCommand(cmd);
+    if (!writer) { log("CMD", "Not connected", "bad"); return; }
+    const seq = (S.seq = (S.seq + 1) & 0xFFFF);
+    const p = { cmd, tries: 0, timer: 0 };
+    S.pending.set(seq, p);
+    const attempt = () => {
+      if (!S.pending.has(seq)) return;
+      if (p.tries++ >= 3) { S.pending.delete(seq); log("CMD", CMD[cmd] + ": no acknowledgement after 3 tries", "bad"); return; }
+      send("TX:" + hex(buildCommand(seq, cmd, 0)));
+      p.timer = setTimeout(attempt, 1500);
+    };
+    log("CMD", CMD[cmd], "cmd");
+    attempt();
+  }
+
+  function onAck(d) {
+    const p = S.pending.get(d.ackedSeq);
+    if (!p) return;
+    clearTimeout(p.timer);
+    S.pending.delete(d.ackedSeq);
+    log("ACK", CMD[p.cmd] + ": " + (ACK[d.result] || "result " + d.result), d.result === 0 ? "ok" : "warn");
+  }
+
+  // ------------------------------------------------------------ helpers
+  const fmt = (v, dp) => (v === null || v === undefined || !isFinite(v) ? "--" : v.toFixed(dp).replace(/^-(?=0(\.0*)?$)/, ""));
+  const fmtInt = (v) => (v === null || v === undefined || !isFinite(v) ? "--" : (Math.round(v) || 0).toLocaleString("en-US"));
+  function battPct(v) {
+    const t = [[4.2, 100], [4.1, 90], [4.0, 78], [3.9, 64], [3.8, 50], [3.75, 40], [3.7, 30], [3.6, 15], [3.5, 7], [3.3, 0]];
+    if (v >= 4.2) return 100;
+    for (let i = 1; i < t.length; i++) if (v >= t[i][0]) return Math.round(t[i][1] + (t[i - 1][1] - t[i][1]) * (v - t[i][0]) / (t[i - 1][0] - t[i][0]));
+    return 0;
+  }
+  function rate() {
+    const t = now();
+    while (S.rx.length && t - S.rx[0] > 5000) S.rx.shift();
+    return S.rx.length / 5;
+  }
+  function stale() {
+    const lim = S.fast && S.fast.phase === PH.LANDED ? 6000 : 3500;
+    return !S.fast || now() - S.lastRx > lim;
+  }
+  function flightTime() {
+    const f = S.fast, fl = S.flight;
+    if (!f || fl.launchTs === null || f.phase < PH.BOOST) return null;
+    const land = fl.ev[PH.LANDED];
+    return ((f.phase === PH.LANDED && land ? land.ts : f.ts) - fl.launchTs) / 1000;
+  }
+  function clock(s) {
+    if (s === null) return "--:--.-";
+    const m = Math.floor(s / 60);
+    return String(m).padStart(2, "0") + ":" + (s - m * 60).toFixed(1).padStart(4, "0");
+  }
+  function euler(q) {
+    const { qw: w, qx: x, qy: y, qz: z } = q;
+    const r = 180 / Math.PI;
+    return {
+      roll: Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)) * r,
+      pitch: Math.asin(Math.max(-1, Math.min(1, 2 * (w * y - z * x)))) * r,
+      yaw: Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)) * r,
+      // angle between the nose (+Y) and vertical
+      tilt: Math.acos(Math.max(-1, Math.min(1, 1 - 2 * (x * x + z * z)))) * r,
+    };
+  }
+  function haversine(a1, o1, a2, o2) {
+    const r = Math.PI / 180, R = 6371000;
+    const h = Math.sin((a2 - a1) * r / 2) ** 2 + Math.cos(a1 * r) * Math.cos(a2 * r) * Math.sin((o2 - o1) * r / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+  function bearing(a1, o1, a2, o2) {
+    const r = Math.PI / 180;
+    const y = Math.sin((o2 - o1) * r) * Math.cos(a2 * r);
+    const x = Math.cos(a1 * r) * Math.sin(a2 * r) - Math.sin(a1 * r) * Math.cos(a2 * r) * Math.cos((o2 - o1) * r);
+    return (Math.atan2(y, x) / r + 360) % 360;
+  }
+  const compass = (b) => ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"][Math.round(b / 22.5) % 16];
+
+  // ------------------------------------------------------------ telemetry list
+  // [section, [id, label, unit, sub?]] - built once, values updated in place
+  const TELE = [
+    ["Flight", [["phase", "Phase"], ["tplus", "Flight time", "s"], ["alt", "Altitude AGL", "ft"],
+      ["maxalt", "Max altitude", "ft"], ["vs", "Vertical speed", "ft/s"], ["gmag", "Acceleration", "g"], ["peakg", "Peak accel", "g"]]],
+    ["Position", [["lat", "Latitude", "deg"], ["lon", "Longitude", "deg"], ["sats", "Satellites"], ["fixage", "Last fix", "s"],
+      ["gpstime", "GPS time", "UTC"]]],
+    ["Sensors", [["accel", "Accel X / Y / Z", "g"], ["gyro", "Gyro X / Y / Z", "°/s"], ["press", "Pressure", "Pa"],
+      ["rpy", "Roll / pitch / yaw", "°"], ["tilt", "Tilt from vertical", "°"], ["filter", "Attitude filter"]]],
+    ["Power & storage", [["batt", "Battery", "V"], ["flashpct", "Log used", "%"],
+      ["flashbytes", "Log written", "B"], ["flasherr", "Log write errors"]]],
+    ["Radio", [["rssi", "RSSI", "dBm"], ["snr", "SNR", "dB"], ["rate", "Packet rate", "/s"], ["age", "Last packet", "s"], ["seqfast", "Fast seq / timestamp", ""]]],
+    ["Status flags", "flags"],
+    ["Packet health", [["pgood", "Good"], ["ptypes", "F / S / O / E", "", 1], ["pbad", "Rejected"],
+      ["pwhy1", "crc / len / text", "", 1], ["pwhy2", "magic/ver/type/short", "", 1], ["pseq", "Seq gaps / resets"],
+      ["pconn", "Connection"], ["plast", "Last rejected"]]],
+  ];
+  const FLAGS = [["REC", "Recording"], ["V5", "5V rail"], ["FIX", "GPS fix"], ["GPS", "GPS OK"], ["BARO", "Barometer OK"], ["IMU", "IMU OK"],
+    ["FLASH", "Log chip OK"], ["LORA", "LoRa OK"], ["ARMED", "Armed"], ["CAM", "Camera rec"], ["GAUGE", "Fuel gauge"], ["MUTED", "Buzzer muted"],
+    ["WARM", "Resumed after reset"], ["FULL", "Log full"]];
+
+  function buildTele() {
+    let h = "";
+    for (const [sec, rows] of TELE) {
+      h += '<div class="sec">' + sec + "</div>";
+      if (rows === "flags") {
+        h += '<div class="flags">' + FLAGS.map(([k, l]) => '<div class="flag" id="f_' + k + '"><i></i>' + l + "</div>").join("") + "</div>";
+        continue;
+      }
+      for (const [id, label, unit, sub] of rows) {
+        h += '<div class="kv' + (sub ? " sub" : "") + '"><span>' + label + '</span><b id="v_' + id + '">--</b><i>' + (unit || "") + "</i></div>";
+      }
+    }
+    $("teleBody").innerHTML = h;
+  }
+  function setV(id, text, cls) {
+    const e = $("v_" + id);
+    if (!e) return;
+    if (e.textContent !== text) e.textContent = text;
+    const c = cls || "";
+    if (e.className !== c) e.className = c;
+  }
+  function setFlag(k, state) {   // state: "y" | "n" | "a" | "w" | ""
+    const e = $("f_" + k);
+    if (e) e.className = "flag " + state;
+  }
+
+  function updateTele() {
+    const f = S.fast, st = S.status, o = S.orient, fl = S.flight;
+    $("teleBody").classList.toggle("stale-data", stale());
+    const ft = flightTime();
+    if (f) {
+      setV("phase", PHASE_NAMES[f.phase] || "?", f.phase === PH.ARMED ? "bad" : f.phase >= PH.BOOST ? "ok" : "");
+      setV("tplus", ft === null ? "--" : ft.toFixed(1));
+      setV("alt", fmtInt(f.altM * FT));
+      $("v_alt").title = f.altM.toFixed(1) + " m";
+      setV("maxalt", fmtInt(fl.maxAltM * FT));
+      setV("vs", (f.vsMs > 0 ? "+" : "") + fmtInt(f.vsMs * FT));
+      setV("gmag", f.status & ST.IMU ? fmt(f.g, 2) : "--");
+      setV("peakg", fmt(fl.peakG, 1));
+      setV("lat", f.status & ST.FIX ? fmt(f.lat, 6) : (S.fix ? fmt(S.fix.lat, 6) : "--"), f.status & ST.FIX ? "" : "dim");
+      setV("lon", f.status & ST.FIX ? fmt(f.lon, 6) : (S.fix ? fmt(S.fix.lon, 6) : "--"), f.status & ST.FIX ? "" : "dim");
+      setV("sats", String(f.sats), f.status & ST.FIX ? "ok" : f.status & ST.GPS ? "warn" : "bad");
+      setV("accel", fmt(f.ax, 2) + " / " + fmt(f.ay, 2) + " / " + fmt(f.az, 2));
+      setV("gyro", fmt(f.gx, 0) + " / " + fmt(f.gy, 0) + " / " + fmt(f.gz, 0));
+      setV("press", f.status & ST.BARO ? fmtInt(f.pressure) : "--");
+      setV("seqfast", f.seq + " / " + (f.ts / 1000).toFixed(1) + "s");
+      for (const [k] of FLAGS) {
+        const on = k in ST ? f.status & ST[k] : f.flags2 & F2[k];
+        let s = on ? "y" : "";
+        if (["GPS", "BARO", "IMU", "FLASH", "LORA", "GAUGE"].includes(k) && !on) s = (k === "BARO" || k === "IMU") && !(f.status & ST.V5) ? "" : "n";
+        if (k === "REC" || k === "CAM") s = on ? "a" : "";
+        if (k === "ARMED" && on) s = "n";
+        if ((k === "WARM" || k === "FULL" || k === "MUTED") && on) s = "w";
+        setFlag(k, s);
+      }
+    }
+    setV("fixage", S.fix ? ((now() - S.fixAt) / 1000).toFixed(0) : "--");
+    if (o) {
+      const e = euler(o);
+      setV("rpy", fmt(e.roll, 0) + " / " + fmt(e.pitch, 0) + " / " + fmt(e.yaw, 0));
+      setV("tilt", fmt(e.tilt, 1));
+      setV("filter", o.converged ? "converged" : "settling", o.converged ? "ok" : "warn");
+    }
+    if (st) {
+      const v = st.battMv / 1000;
+      setV("batt", st.battMv ? fmt(v, 3) + "  " + battPct(v) + "%" : "--", !st.battMv ? "dim" : v >= 3.8 ? "ok" : v >= 3.6 ? "warn" : "bad");
+      setV("flashpct", String(st.flashPct), st.flashPct >= 90 ? "bad" : st.flashPct >= 75 ? "warn" : "");
+      setV("flashbytes", fmtInt(st.flashBytes));
+      setV("flasherr", String(st.flashErrors), st.flashErrors ? "warn" : "");
+      setV("gpstime", st.unix ? new Date(st.unix * 1000).toISOString().slice(11, 19) : "no fix");
+    }
+    setV("rssi", S.mode === "fc" ? "USB" : S.rssi === null ? "--" : String(S.rssi), S.rssi === null ? "" : S.rssi > -100 ? "ok" : S.rssi > -115 ? "warn" : "bad");
+    setV("snr", S.snr === null ? "--" : String(S.snr));
+    setV("rate", fmt(rate(), 1));
+    setV("age", S.lastRx ? ((now() - S.lastRx) / 1000).toFixed(1) : "--", stale() && S.lastRx ? "bad" : "");
+    const s = S.stats, w = s.why, n = (k) => String(w[k] || 0);
+    setV("pgood", fmtInt(s.good));
+    const bt = s.byType;
+    setV("ptypes", (bt[1] || 0) + " / " + (bt[2] || 0) + " / " + (bt[3] || 0) + " / " + (bt[7] || 0));
+    setV("pbad", fmtInt(s.bad), s.bad ? "warn" : "");
+    setV("pwhy1", n("crc") + " / " + n("length") + " / " + n("text"));
+    setV("pwhy2", n("magic") + " / " + n("version") + " / " + n("type") + " / " + n("short"), w.version ? "bad" : "");
+    setV("pseq", fmtInt(s.gaps) + " / " + s.resets);
+    setV("pconn", S.mode === "gs" ? "ground station" : S.mode === "fc" ? "USB direct" : S.mode === "demo" ? "demo" : port ? "identifying" : "none");
+    setV("plast", s.lastBad ? s.lastBad.slice(0, 22) : "--");
+    $("v_plast").title = s.lastBad;
+    $("teleNote").textContent = w.version ? "version mismatch - reflash both boards" : "";
+  }
+
+  // ------------------------------------------------------------ top bar + phase strip
+  function updateTop() {
+    const st = stale();
+    let dot = "", text = "Disconnected";
+    if (S.mode === "demo") { dot = "ok"; text = "Demo"; }
+    else if (port) {
+      const who = S.mode === "fc" ? "Flight computer (USB)" : S.mode === "gs" ? "Ground station" : "Identifying";
+      if (!S.fast) { dot = "warn"; text = who + " - no rocket data"; }
+      else if (st) { dot = "bad"; text = who + " - link lost"; }
+      else { dot = "ok"; text = who; }
+    }
+    $("linkDot").className = "dot " + dot;
+    $("linkText").textContent = text;
+    const r = S.rssi;
+    const lvl = S.mode === "fc" ? 4 : r === null || st ? 0 : r > -85 ? 4 : r > -100 ? 3 : r > -110 ? 2 : 1;
+    $("bars").className = "bars l" + lvl;
+    $("rssiText").textContent = S.mode === "fc" ? "USB" : r === null ? "--- dBm" : r + " dBm";
+    $("rateText").textContent = rate().toFixed(1) + "/s";
+    $("ageText").textContent = S.lastRx ? ((now() - S.lastRx) / 1000).toFixed(1) + " s" : "--";
+    const rec = S.fast && (S.fast.status & ST.REC);
+    const rc = $("recCell");
+    rc.className = "cell " + (rec ? "rec" : "norec" + (S.fast && Math.floor(now() / 500) % 2 ? " blink" : ""));
+    rc.textContent = !S.fast ? "NO DATA" : rec ? "RECORDING" : "NOT RECORDING";
+    $("utcText").textContent = new Date().toISOString().slice(11, 19);
+    $("demoSpeed").hidden = S.mode !== "demo";
+    $("btnDemo").textContent = S.mode === "demo" ? "Stop demo" : "Demo";
+    $("clock").textContent = "T+ " + clock(flightTime());
+  }
+
+  function updatePhases() {
+    const box = $("phases");
+    if (!box.children.length) box.innerHTML = PHASE_NAMES.map((n, i) => '<div><b>' + n + '</b><span id="pt' + i + '"></span></div>').join("");
+    const p = S.fast ? S.fast.phase : -1, fl = S.flight;
+    PHASE_NAMES.forEach((_, i) => {
+      const e = box.children[i];
+      let c = i === p ? "now" + (i === PH.ARMED ? " armed" : "") : (p >= PH.ARMED && i < p && (i === 0 || i >= PH.ARMED)) ? "done" : "";
+      if (e.className !== c) e.className = c;
+      const ev = fl.ev[i];
+      $("pt" + i).textContent = ev && fl.launchTs !== null ? "T+" + ((ev.ts - fl.launchTs) / 1000).toFixed(1) + "  " + fmtInt(ev.altM * FT) + " ft" : "";
+    });
+  }
+
+  // ------------------------------------------------------------ vehicle diagram
+  const NS = "http://www.w3.org/2000/svg";
+  const C = { ok: "#46b15a", warn: "#e3a52a", bad: "#e5484d", off: "#50575f", act: "#3ea6dd", burn: "#ff8c1a" };
+  const PARTS = [
+    { id: "gps", name: "GPS", x: 200, y: 200, w: 40, h: 34, side: "L", ly: 196 },
+    { id: "radio", name: "LORA RADIO", x: 187, y: 276, w: 66, h: 28, side: "R", ly: 262 },
+    { id: "fc", name: "FLIGHT COMPUTER", x: 187, y: 314, w: 66, h: 30, side: "L", ly: 300 },
+    { id: "imu", name: "IMU", x: 187, y: 354, w: 30, h: 30, side: "L", ly: 380 },
+    { id: "baro", name: "BAROMETER", x: 223, y: 354, w: 30, h: 30, side: "R", ly: 368 },
+    { id: "batt", name: "BATTERY", x: 187, y: 394, w: 66, h: 50, side: "L", ly: 458 },
+    { id: "flash", name: "FLIGHT LOG", x: 187, y: 454, w: 66, h: 26, side: "R", ly: 474 },
+    { id: "cam", name: "CAMERA / 5V", x: 187, y: 490, w: 66, h: 30, side: "L", ly: 536 },
+    { id: "chute", name: "PARACHUTE", x: 187, y: 530, w: 66, h: 58, side: "R", ly: 578 },
+    { id: "motor", name: "MOTOR", x: 192, y: 600, w: 56, h: 56, side: "L", ly: 640 },
+  ];
+  const parts = {};
+  function el(tag, a, parent) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in a) e.setAttribute(k, a[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function buildRocket() {
+    const svg = $("rocket");
+    const can = el("g", { id: "canopy", visibility: "hidden" }, svg);
+    el("path", { d: "M150,82 Q220,4 290,82 Z", fill: C.ok, "fill-opacity": 0.18, stroke: C.ok, "stroke-width": 2 }, can);
+    [150, 185, 220, 255, 290].forEach((x) => el("line", { x1: x, y1: 82, x2: 220, y2: 150, stroke: C.ok, "stroke-opacity": 0.55 }, can));
+    const air = el("g", { id: "air", fill: "none", "stroke-width": 3, "stroke-linejoin": "round" }, svg);
+    el("path", { d: "M175,262 C175,205 198,168 220,150 C242,168 265,205 265,262" }, air);
+    el("rect", { x: 175, y: 262, width: 90, height: 400, rx: 3 }, air);
+    el("path", { d: "M175,600 L134,664 L134,712 L175,676" }, air);
+    el("path", { d: "M265,600 L306,664 L306,712 L265,676" }, air);
+    el("path", { d: "M202,662 L196,682 L244,682 L238,662" }, air);
+    el("line", { x1: 175, y1: 349, x2: 265, y2: 349, "stroke-width": 1, "stroke-opacity": 0.45 }, air);
+    el("path", { id: "flame", d: "M200,684 Q220,756 240,684 Z", fill: C.burn, "fill-opacity": 0.85, visibility: "hidden" }, svg);
+    for (const p of PARTS) {
+      const g = el("g", {}, svg);
+      const title = el("title", {}, g);
+      const rect = el("rect", { x: p.x, y: p.y, width: p.w, height: p.h, rx: 4, "stroke-width": 2 }, g);
+      if (p.id === "batt") for (let i = 0; i < 4; i++) el("rect", { x: p.x + 8 + i * 13, y: p.y + 12, width: 9, height: p.h - 24, rx: 1, fill: "#000", "fill-opacity": 0.28 }, g);
+      if (p.id === "motor") for (let i = 1; i < 4; i++) el("line", { x1: p.x + 6, y1: p.y + i * 14, x2: p.x + p.w - 6, y2: p.y + i * 14, stroke: "#000", "stroke-opacity": 0.32, "stroke-width": 2 }, g);
+      if (p.id === "chute") el("path", { d: `M${p.x + 12},${p.y + 40} Q${p.x + p.w / 2},${p.y + 6} ${p.x + p.w - 12},${p.y + 40} Z`, fill: "#000", "fill-opacity": 0.28 }, g);
+      if (p.id === "cam") el("circle", { class: "acc", cx: 270, cy: p.y + p.h / 2, r: 6, "stroke-width": 2, fill: "none" }, g);
+      if (p.id === "radio") el("line", { class: "acc", x1: p.x + p.w - 10, y1: p.y + 4, x2: p.x + p.w - 10, y2: p.y - 8, "stroke-width": 2 }, g);
+      const L = p.side === "L", ex = L ? p.x : p.x + p.w, cy = p.y + p.h / 2, endX = L ? 14 : 426;
+      const line = el("polyline", { points: `${ex},${cy} ${L ? 150 : 290},${p.ly} ${endX},${p.ly}`, fill: "none", "stroke-width": 1.2 }, g);
+      const val = el("text", { x: endX, y: p.ly - 7, "text-anchor": L ? "start" : "end", "font-size": 24, "font-weight": 700 }, g);
+      const name = el("text", { x: endX, y: p.ly + 17, "text-anchor": L ? "start" : "end", "font-size": 14.5, fill: "#8a939d" }, g);
+      name.textContent = p.name;
+      parts[p.id] = { rect, line, val, title, acc: g.querySelectorAll(".acc"), name: p.name };
+    }
+  }
+  function part(id, state, value, tip) {
+    const p = parts[id], c = C[state] || C.off;
+    p.rect.setAttribute("fill", c);
+    p.rect.setAttribute("fill-opacity", state === "off" ? 0.3 : 0.85);
+    p.rect.setAttribute("stroke", c);
+    p.line.setAttribute("stroke", c);
+    p.line.setAttribute("stroke-opacity", 0.65);
+    p.acc.forEach((e) => e.setAttribute("stroke", c));
+    p.val.setAttribute("fill", state === "off" ? "#7b848f" : c);
+    p.val.textContent = value;
+    p.title.textContent = p.name + ": " + (tip || value);
+  }
+  function updateRocket() {
+    const f = S.fast, st = S.status, sl = stale();
+    $("rocket").style.opacity = f && sl ? 0.5 : 1;
+    if (!f) { PARTS.forEach((p) => part(p.id, "off", "--", "no data")); $("air").setAttribute("stroke", C.off); return; }
+    const v5 = !!(f.status & ST.V5), ph = f.phase, crit = [];
+    const set = (id, s, v, tip) => { part(id, s, v, tip); if (["imu", "baro", "batt", "fc", "flash"].includes(id)) crit.push(s); };
+
+    if (!(f.status & ST.GPS)) set("gps", "bad", "NO GPS", "no data from GPS module");
+    else if (!(f.status & ST.FIX)) set("gps", "warn", f.sats + " SAT", "no 3D fix yet");
+    else set("gps", "ok", f.sats + " SAT", "3D fix");
+
+    if (S.mode === "fc") set("radio", f.status & ST.LORA ? "act" : "bad", "USB", "connected by USB");
+    else if (!(f.status & ST.LORA)) set("radio", "bad", "FAULT");
+    else if (S.rssi === null) set("radio", "ok", rate().toFixed(1) + "/s");
+    else set("radio", S.rssi > -100 ? "ok" : S.rssi > -115 ? "warn" : "bad", S.rssi + " dBm", "SNR " + S.snr + " dB");
+
+    set("fc", f.flags2 & F2.WARM ? "warn" : "ok", f.flags2 & F2.WARM ? "RESET" : "OK", f.flags2 & F2.WARM ? "rebooted and resumed flight state" : "running");
+
+    if (!v5) { set("imu", "off", "OFF", "5V rail off"); set("baro", "off", "OFF", "5V rail off"); }
+    else {
+      set("imu", f.status & ST.IMU ? "ok" : "bad", f.status & ST.IMU ? f.g.toFixed(1) + " g" : "FAULT");
+      set("baro", f.status & ST.BARO ? "ok" : "bad", f.status & ST.BARO ? fmtInt(f.altM * FT) + " ft" : "FAULT");
+    }
+
+    if (st && st.battMv) { const v = st.battMv / 1000; set("batt", v >= 3.8 ? "ok" : v >= 3.6 ? "warn" : "bad", battPct(v) + "%", v.toFixed(2) + " V"); }
+    else set("batt", f.flags2 & F2.GAUGE ? "off" : "warn", f.flags2 & F2.GAUGE ? "--" : "NO GAUGE");
+
+    const pct = st ? st.flashPct : null;
+    if (!(f.status & ST.FLASH)) set("flash", "bad", "NO LOG");
+    else if (f.flags2 & F2.FULL) set("flash", "bad", "FULL");
+    else if (f.status & ST.REC) set("flash", "act", "REC" + (pct !== null ? " " + pct + "%" : ""));
+    else set("flash", pct !== null && pct >= 75 ? "warn" : "ok", pct !== null ? pct + "%" : "OK");
+
+    if (!v5) set("cam", "off", "OFF");
+    else set("cam", f.flags2 & F2.CAM ? "act" : "ok", f.flags2 & F2.CAM ? "REC" : "READY");
+
+    if (ph >= PH.CHUTE) set("chute", "ok", "OUT");
+    else if (ph === PH.DESCENT) set("chute", "warn", "WAITING");
+    else set("chute", ph === PH.ARMED ? "ok" : "off", "PACKED");
+
+    if (ph === PH.BOOST) set("motor", "burn", "BURN");
+    else if (ph >= PH.COAST) set("motor", "off", "SPENT");
+    else set("motor", ph === PH.ARMED ? "ok" : "off", "READY");
+
+    $("flame").setAttribute("visibility", ph === PH.BOOST && !sl ? "visible" : "hidden");
+    $("canopy").setAttribute("visibility", ph >= PH.CHUTE ? "visible" : "hidden");
+    $("air").setAttribute("stroke", sl ? C.off : C[crit.includes("bad") ? "bad" : crit.includes("warn") ? "warn" : "ok"]);
+  }
+
+  function checks() {
+    const f = S.fast, st = S.status, v = st && st.battMv ? st.battMv / 1000 : null, on = f && f.status & ST.V5;
+    return [
+      ["Link", f && !stale(), f ? rate().toFixed(1) + "/s" : ""],
+      ["Battery", v !== null && v >= 3.8, v !== null ? v.toFixed(2) + "V" : ""],
+      ["GPS fix", f && f.status & ST.FIX, f ? f.sats + " sat" : ""],
+      ["Log", f && f.status & ST.FLASH && !(f.flags2 & F2.FULL) && (!st || st.flashPct < 80), st ? st.flashPct + "%" : ""],
+      ["Sensors", on ? f.status & ST.IMU && f.status & ST.BARO : null, on ? "" : "on arm"],
+      ["Camera", on ? f.flags2 & F2.CAM : null, on ? (f.flags2 & F2.CAM ? "rec" : "idle") : "on arm"],
+    ];
+  }
+  function updateArm() {
+    $("checks").innerHTML = checks().map(([l, ok, d]) => '<div class="' + (ok === null ? "" : ok ? "y" : "n") + '"><i></i>' + l + "<em>" + d + "</em></div>").join("");
+    const b = $("btnArm"), f = S.fast;
+    b.classList.remove("disarm");
+    if (!S.mode || !f || stale()) { b.disabled = true; b.textContent = "ARM"; return; }
+    if (f.phase >= PH.BOOST && f.phase <= PH.CHUTE) { b.disabled = true; b.textContent = "IN FLIGHT"; return; }
+    b.disabled = false;
+    if (f.phase === PH.ARMED || f.phase === PH.LANDED) { b.textContent = "DISARM"; b.classList.add("disarm"); }
+    else b.textContent = "ARM";
+  }
+  function updateEvents() {
+    const fl = S.flight, rows = [];
+    for (let p = PH.BOOST; p <= PH.LANDED; p++) {
+      const e = fl.ev[p];
+      if (!e) continue;
+      rows.push("<tr><td>" + EVENT_NAMES[p] + "</td><td>" + (fl.launchTs === null ? "--" : ((e.ts - fl.launchTs) / 1000).toFixed(1)) + "</td><td>" +
+        fmtInt(e.altM * FT) + "</td><td>" + fmtInt(e.vsMs * FT) + "</td><td>" + (e.reason === null || e.reason === undefined ? "~" : REASONS[e.reason]) + "</td></tr>");
+    }
+    const h = rows.length ? rows.join("") : '<tr><td colspan="5" style="color:var(--faint)">No flight events yet</td></tr>';
+    if ($("evRows").innerHTML !== h) $("evRows").innerHTML = h;
+  }
+
+  // ------------------------------------------------------------ 3D attitude
+  const att = (function () {
+    const canvas = $("three");
+    if (typeof THREE === "undefined") { $("attEmpty").textContent = "three.js failed to load (vendor/three.min.js)"; return { target() {}, frame() {} }; }
+    let renderer;
+    try { renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true }); }
+    catch (e) { $("attEmpty").textContent = "3D view unavailable (WebGL is off in this browser)"; return { target() {}, frame() {} }; }
+    const scene = new THREE.Scene();
+    const cam = new THREE.PerspectiveCamera(38, 1, 0.1, 100);
+    scene.add(new THREE.HemisphereLight(0xdfe8f2, 0x20242a, 0.85));
+    const sun = new THREE.DirectionalLight(0xffffff, 0.7);
+    sun.position.set(3, 6, 4);
+    scene.add(sun);
+    const grid = new THREE.GridHelper(6, 12, 0x3a424c, 0x232930);
+    grid.position.y = -1.15;
+    scene.add(grid);
+    // compass marks on the grid (relative: no magnetometer)
+    const up = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(1.9, -1.15, -1.9), 0.7, 0x3ea6dd, 0.12, 0.07);
+    scene.add(up);
+
+    const rocket = new THREE.Group();
+    const white = new THREE.MeshStandardMaterial({ color: 0xd9dde2, roughness: 0.6, metalness: 0.1 });
+    const red = new THREE.MeshStandardMaterial({ color: 0xc8333a, roughness: 0.5 });
+    const dark = new THREE.MeshStandardMaterial({ color: 0x2b3038, roughness: 0.7 });
+    const L = 1.5, R = 0.12;
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(R, R, L, 28), white);
+    rocket.add(body);
+    const nose = new THREE.Mesh(new THREE.ConeGeometry(R, 0.48, 28), red);
+    nose.position.y = L / 2 + 0.24;
+    rocket.add(nose);
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(R * 1.01, R * 1.01, 0.06, 28), dark);
+    band.position.y = 0.12;
+    rocket.add(band);
+    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(R * 0.55, R * 0.75, 0.1, 20), dark);
+    nozzle.position.y = -L / 2 - 0.05;
+    rocket.add(nozzle);
+    for (let i = 0; i < 3; i++) {
+      const shape = new THREE.Shape();
+      shape.moveTo(0, 0); shape.lineTo(0.2, -0.12); shape.lineTo(0.2, -0.34); shape.lineTo(0, -0.28); shape.lineTo(0, 0);
+      const fin = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 0.015, bevelEnabled: false }), i === 0 ? red : dark);
+      const a = (i / 3) * Math.PI * 2;
+      fin.position.set(Math.cos(a) * R, -L / 2 + 0.32, -Math.sin(a) * R);
+      fin.rotation.y = a;
+      rocket.add(fin);
+    }
+    scene.add(rocket);
+
+    let theta = 0.75, phi = 1.15, radius = 4.6;
+    const cur = new THREE.Quaternion(), goal = new THREE.Quaternion();
+    let haveData = false, dirty = true;
+    function place() {
+      cam.position.set(radius * Math.sin(phi) * Math.sin(theta), radius * Math.cos(phi), radius * Math.sin(phi) * Math.cos(theta));
+      cam.lookAt(0, 0, 0);
+      dirty = true;
+    }
+    place();
+    let drag = null;
+    canvas.addEventListener("pointerdown", (e) => { drag = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      theta -= (e.clientX - drag[0]) * 0.008;
+      phi = Math.min(Math.PI - 0.1, Math.max(0.1, phi - (e.clientY - drag[1]) * 0.008));
+      drag = [e.clientX, e.clientY];
+      place();
+    });
+    canvas.addEventListener("pointerup", () => { drag = null; });
+    canvas.addEventListener("dblclick", () => { theta = 0.75; phi = 1.15; radius = 4.6; place(); });
+    canvas.addEventListener("wheel", (e) => { e.preventDefault(); radius = Math.min(10, Math.max(2.2, radius + e.deltaY * 0.003)); place(); }, { passive: false });
+    new ResizeObserver(() => { dirty = true; }).observe(canvas);
+
+    function setOpacity(o) {
+      rocket.traverse((m) => { if (m.material) { m.material.transparent = o < 1; m.material.opacity = o; } });
+    }
+    setOpacity(0.3);
+
+    return {
+      target(o) {
+        goal.set(o.qx, o.qy, o.qz, o.qw).normalize();
+        if (!haveData) { cur.copy(goal); haveData = true; setOpacity(1); $("attEmpty").hidden = true; }
+        dirty = true;
+      },
+      frame() {
+        const w = canvas.clientWidth, h = canvas.clientHeight;
+        if (!w || !h) return;
+        if (canvas.width !== Math.floor(w * Math.min(devicePixelRatio, 2))) {
+          renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+          renderer.setSize(w, h, false);
+          cam.aspect = w / h;
+          cam.updateProjectionMatrix();
+          dirty = true;
+        }
+        // orientation arrives at 2 Hz - ease towards it so motion looks continuous
+        if (haveData && cur.angleTo(goal) > 0.002) { cur.slerp(goal, 0.18); dirty = true; }
+        if (!dirty) return;
+        rocket.quaternion.copy(cur);
+        renderer.render(scene, cam);
+        dirty = false;
+      },
+    };
+  })();
+
+  function updateAttText() {
+    const o = S.orient;
+    if (!o) { $("attText").innerHTML = ""; return; }
+    const e = euler(o);
+    $("attText").innerHTML =
+      'roll  <b>' + fmt(e.roll, 1).padStart(6) + '°</b>   pitch <b>' + fmt(e.pitch, 1).padStart(6) + '°</b><br>' +
+      'yaw   <b>' + fmt(e.yaw, 1).padStart(6) + '°</b>   tilt  <b>' + fmt(e.tilt, 1).padStart(6) + '°</b><br>' +
+      '<span class="d">yaw is relative (no magnetometer) · filter ' + (o.converged ? "converged" : "settling") + "</span>";
+  }
+
+  // ------------------------------------------------------------ map
+  const trk = (function () {
+    if (typeof L === "undefined") {
+      $("map").innerHTML = '<div class="empty">Leaflet failed to load (vendor/leaflet.js)</div>';
+      const noop = () => {};
+      return { point: noop, landed: noop, newFlight: noop, me: noop, clear: noop };
+    }
+    const map = L.map("map", { zoomControl: true, attributionControl: true, preferCanvas: true }).setView([39.5, -98.35], 4);
+    const layers = {
+      osm: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap contributors" }),
+      dark: L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", { maxZoom: 20, subdomains: "abcd", attribution: "© OpenStreetMap contributors © CARTO" }),
+      sat: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Imagery © Esri" }),
+    };
+    let active = "osm", osmErrors = 0, follow = true, centred = false;
+    layers.osm.addTo(map);
+    // openstreetmap.org refuses tiles without a Referer, which is what a page opened
+    // from file:// sends. Fall back to CARTO's rendering of the same OSM data.
+    layers.osm.on("tileerror", () => {
+      if (++osmErrors === 4 && active === "osm") {
+        setLayer("dark");
+        log("MAP", "openstreetmap.org tiles not loading (offline, or page opened as a file) - switched to CARTO", "warn");
+      }
+    });
+    function setLayer(name) {
+      map.removeLayer(layers[active]);
+      layers[name].addTo(map);
+      active = name;
+      document.querySelectorAll("#layerSeg .b").forEach((b) => b.classList.toggle("on", b.dataset.layer === name));
+    }
+    document.querySelectorAll("#layerSeg .b").forEach((b) => b.addEventListener("click", () => setLayer(b.dataset.layer)));
+    $("btnFollow").addEventListener("click", () => { follow = !follow; $("btnFollow").classList.toggle("on", follow); if (follow && S.fix) map.panTo([S.fix.lat, S.fix.lon]); });
+    map.on("dragstart", () => { follow = false; $("btnFollow").classList.remove("on"); });
+
+    const path = L.polyline([], { color: "#ff8c1a", weight: 2.5, opacity: 0.9 }).addTo(map);
+    const dots = L.layerGroup().addTo(map);
+    const live = L.circleMarker([0, 0], { radius: 7, color: "#fff", weight: 2, fillColor: "#e5484d", fillOpacity: 1 });
+    let launchMk = null, landMk = null, meMk = null, meLine = null, last = null;
+    const PHASE_COLORS = ["#7b848f", "#e5484d", "#ff8c1a", "#3ea6dd", "#3ea6dd", "#46b15a", "#46b15a"];
+
+    function hoverText(p) {
+      return p.lat.toFixed(7) + ", " + p.lon.toFixed(7) + "  " + fmtInt(p.alt) + " ft  seq " + p.seq + "  t " + (p.ts / 1000).toFixed(1) + " s";
+    }
+    return {
+      point(d) {
+        const ll = [d.lat, d.lon];
+        if (!map.hasLayer(live)) live.addTo(map);
+        live.setLatLng(ll);
+        if (!centred) { map.setView(ll, 17); centred = true; }
+        else if (follow) map.panTo(ll, { animate: false });
+        if (d.phase >= PH.BOOST && !launchMk) launchMk = L.circleMarker(ll, { radius: 5, color: "#ff8c1a", weight: 2, fillOpacity: 0 }).bindTooltip("Launch").addTo(map);
+        // sample like the desktop app: at most 1/s and only after moving 2 m
+        const t = now();
+        if (last && (t - last.t < 1000 || haversine(last.lat, last.lon, d.lat, d.lon) < 2)) return;
+        last = { t, lat: d.lat, lon: d.lon };
+        path.addLatLng(ll);
+        const p = { lat: d.lat, lon: d.lon, alt: d.altM * FT, seq: d.seq, ts: d.ts };
+        const m = L.circleMarker(ll, { radius: 3, weight: 0, fillColor: PHASE_COLORS[d.phase] || "#7b848f", fillOpacity: 0.9 })
+          .bindTooltip(hoverText(p), { direction: "top" });
+        m.on("mouseover", () => { $("mapHover").textContent = hoverText(p); });
+        m.addTo(dots);
+        const all = dots.getLayers();
+        if (all.length > 2000) dots.removeLayer(all[0]);
+      },
+      landed(fix) {
+        if (landMk) map.removeLayer(landMk);
+        landMk = L.circleMarker([fix.lat, fix.lon], { radius: 9, color: "#46b15a", weight: 3, fillOpacity: 0.15 }).bindTooltip("Landed", { permanent: true, direction: "right" }).addTo(map);
+      },
+      me(pos) {
+        const ll = [pos.lat, pos.lon];
+        if (!meMk) meMk = L.circleMarker(ll, { radius: 6, color: "#fff", weight: 2, fillColor: "#3ea6dd", fillOpacity: 1 }).bindTooltip("You").addTo(map);
+        meMk.setLatLng(ll);
+        if (S.fix) {
+          const pts = [ll, [S.fix.lat, S.fix.lon]];
+          if (!meLine) meLine = L.polyline(pts, { color: "#3ea6dd", weight: 1.5, dashArray: "4 4" }).addTo(map); else meLine.setLatLngs(pts);
+        }
+      },
+      clear() {
+        path.setLatLngs([]); dots.clearLayers(); last = null;
+        [launchMk, landMk].forEach((m) => m && map.removeLayer(m));
+        launchMk = landMk = null;
+        $("mapHover").textContent = "";
+      },
+      newFlight() { this.clear(); },
+      invalidate() { map.invalidateSize(); },
+    };
+  })();
+
+  function updateMapInfo() {
+    const f = S.fix;
+    $("mapCoords").textContent = f ? f.lat.toFixed(7) + ", " + f.lon.toFixed(7) : "No GPS fix";
+    let extra = "";
+    if (f) {
+      const age = (now() - S.fixAt) / 1000;
+      extra = age < 3 ? "live" : "last fix " + Math.round(age) + " s ago";
+      if (S.me) {
+        const d = haversine(S.me.lat, S.me.lon, f.lat, f.lon);
+        extra += "  ·  " + (d < 1609 ? fmtInt(d * FT) + " ft" : (d / 1609.34).toFixed(2) + " mi") + " " + compass(bearing(S.me.lat, S.me.lon, f.lat, f.lon)) + " of you";
+      }
+    }
+    $("mapExtra").textContent = extra;
+  }
+
+  // ------------------------------------------------------------ graphs
+  let win = "auto", hoverT = null;
+  const GRAPHS = [
+    { id: "gAlt", title: "Altitude / vertical speed", series: [
+      { k: "alt", name: "alt", unit: "ft", color: "#ff8c1a", axis: 0, dp: 0 },
+      { k: "vs", name: "v/s", unit: "ft/s", color: "#3ea6dd", axis: 1, dp: 0 }] },
+    { id: "gAcc", title: "Acceleration", series: [
+      { k: "g", name: "|a|", unit: "g", color: "#e6e9ec", dp: 2 },
+      { k: "ax", name: "x", unit: "g", color: "#e5484d", dp: 2 },
+      { k: "ay", name: "y", unit: "g", color: "#46b15a", dp: 2 },
+      { k: "az", name: "z", unit: "g", color: "#3ea6dd", dp: 2 }], imu: true },
+    { id: "gGyro", title: "Rotation rate", series: [
+      { k: "gx", name: "x", unit: "°/s", color: "#e5484d", dp: 0 },
+      { k: "gy", name: "y", unit: "°/s", color: "#46b15a", dp: 0 },
+      { k: "gz", name: "z", unit: "°/s", color: "#3ea6dd", dp: 0 }], imu: true },
+  ];
+
+  function niceStep(span, n) {
+    const raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    return (m < 1.5 ? 1 : m < 3 ? 2 : m < 7 ? 5 : 10) * p;
+  }
+
+  function drawGraph(g, view, x0, x1, xOff) {
+    const cv = $(g.id), dpr = Math.min(devicePixelRatio || 1, 2);
+    const W = cv.clientWidth, H = cv.clientHeight;
+    if (!W || !H) return;
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+    const c = cv.getContext("2d");
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, W, H);
+    const two = g.series.some((s) => s.axis === 1);
+    const pl = 40, pr = two ? 40 : 10, pt = 36, pb = 18;
+    const pw = W - pl - pr, ph = H - pt - pb;
+    const X = (t) => pl + (t - x0) / (x1 - x0) * pw;
+    const mono = "11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+    c.font = "600 11px -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif";
+    c.fillStyle = "#9aa3ad";
+    c.textAlign = "left";
+    c.fillText(g.title, 8, 13);
+
+    const pts = g.imu ? view.filter((p) => p.imu) : view;
+    // y ranges per axis
+    const rng = [0, 1].map((ax) => {
+      let lo = Infinity, hi = -Infinity;
+      g.series.filter((s) => (s.axis || 0) === ax).forEach((s) => pts.forEach((p) => { const v = p[s.k]; if (v < lo) lo = v; if (v > hi) hi = v; }));
+      if (!isFinite(lo)) { lo = 0; hi = 1; }
+      if (lo > 0 && g.id === "gAlt") lo = 0;
+      if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
+      const step = niceStep(hi - lo, 4);
+      return { lo: Math.floor(lo / step) * step, hi: Math.ceil(hi / step) * step, step };
+    });
+    const Y = (v, ax) => pt + (1 - (v - rng[ax].lo) / (rng[ax].hi - rng[ax].lo)) * ph;
+
+    // grid
+    c.font = mono;
+    c.lineWidth = 1;
+    for (let v = rng[0].lo; v <= rng[0].hi + 1e-9; v += rng[0].step) {
+      const y = Math.round(Y(v, 0)) + 0.5;
+      c.strokeStyle = Math.abs(v) < 1e-9 ? "#39414b" : "#1f252c";
+      c.beginPath(); c.moveTo(pl, y); c.lineTo(pl + pw, y); c.stroke();
+      c.fillStyle = "#6c7580"; c.textAlign = "right";
+      c.fillText(+v.toFixed(3) + "", pl - 5, y + 3.5);
+    }
+    if (two) {
+      c.textAlign = "left";
+      for (let v = rng[1].lo; v <= rng[1].hi + 1e-9; v += rng[1].step) c.fillText(+v.toFixed(3) + "", pl + pw + 5, Y(v, 1) + 3.5);
+    }
+    // x ticks
+    const xs = niceStep(x1 - x0, Math.max(2, Math.floor(pw / 70)));
+    c.textAlign = "center"; c.fillStyle = "#6c7580";
+    for (let t = Math.ceil((x0 - xOff) / xs) * xs; t + xOff <= x1; t += xs) {
+      const x = Math.round(X(t + xOff)) + 0.5;
+      c.strokeStyle = "#1a2026"; c.beginPath(); c.moveTo(x, pt); c.lineTo(x, pt + ph); c.stroke();
+      c.fillText((xOff ? (t >= 0 ? "+" : "") : "") + +t.toFixed(1) + "s", x, H - 5);
+    }
+    // phase changes
+    let prev = null;
+    view.forEach((p) => {
+      if (prev !== null && p.phase !== prev && p.phase >= PH.BOOST) {
+        const x = Math.round(X(p.t)) + 0.5;
+        c.strokeStyle = "#ff8c1a55"; c.setLineDash([2, 3]); c.beginPath(); c.moveTo(x, pt); c.lineTo(x, pt + ph); c.stroke(); c.setLineDash([]);
+      }
+      prev = p.phase;
+    });
+    // series
+    c.save();
+    c.beginPath(); c.rect(pl, pt, pw, ph); c.clip();
+    const step = Math.max(1, Math.floor(pts.length / (pw * 1.5)));
+    [...g.series].reverse().forEach((s) => {
+      c.strokeStyle = s.color; c.lineWidth = s.k === "g" || s.k === "alt" ? 1.8 : 1.2; c.beginPath();
+      for (let i = 0; i < pts.length; i += step) {
+        const x = X(pts[i].t), y = Y(pts[i][s.k], s.axis || 0);
+        i === 0 ? c.moveTo(x, y) : c.lineTo(x, y);
+      }
+      c.stroke();
+    });
+    c.restore();
+    // legend with value at cursor (or latest)
+    let at = pts[pts.length - 1];
+    if (hoverT !== null && pts.length) {
+      at = pts.reduce((a, p) => (Math.abs(p.t - hoverT) < Math.abs(a.t - hoverT) ? p : a), pts[0]);
+      const x = Math.round(X(at.t)) + 0.5;
+      c.strokeStyle = "#8a939d"; c.beginPath(); c.moveTo(x, pt); c.lineTo(x, pt + ph); c.stroke();
+    }
+    let lx = 8;
+    c.textAlign = "left";
+    g.series.forEach((s) => {
+      const txt = s.name + " " + (at ? at[s.k].toFixed(s.dp) : "--") + (s.unit === "g" && s.k !== "g" ? "" : " " + s.unit);
+      c.fillStyle = s.color; c.fillRect(lx, 20, 8, 2);
+      c.fillStyle = "#c3cad2"; c.fillText(txt, lx + 11, 24);
+      lx += c.measureText(txt).width + 22;
+    });
+  }
+
+  function updateGraphs() {
+    const H = S.hist, fl = S.flight;
+    const tNow = H.length ? H[H.length - 1].t : 0;
+    let x0, x1 = tNow;
+    const first = H.length ? H[0].t : x1;
+    if (win === "all") x0 = first;
+    else if (win === "auto") {
+      if (fl.launchT !== null) {
+        x0 = Math.max(first, fl.launchT - 5);
+        const land = H.find((p) => p.t > fl.launchT && p.phase === PH.LANDED);
+        if (land) x1 = Math.min(tNow, land.t + 15);
+      } else x0 = Math.max(first, x1 - 120);
+    } else x0 = x1 - Number(win);
+    if (x1 - x0 < 10) x0 = x1 - 10;
+    const view = H.filter((p) => p.t >= x0 && p.t <= x1);
+    const xOff = fl.launchT !== null && x1 >= fl.launchT - 30 ? fl.launchT : 0;   // label as T+ once launched
+    GRAPHS.forEach((g) => drawGraph(g, view, x0, x1, xOff || x1));
+    GRAPHS.forEach((g) => { $(g.id)._x = [x0, x1]; });
+  }
+  GRAPHS.forEach((g) => {
+    const cv = $(g.id);
+    cv.addEventListener("mousemove", (e) => {
+      const r = cv.getBoundingClientRect(), two = g.series.some((s) => s.axis === 1);
+      const pl = 40, pr = two ? 40 : 10, [x0, x1] = cv._x || [0, 1];
+      hoverT = x0 + (e.clientX - r.left - pl) / (r.width - pl - pr) * (x1 - x0);
+      updateGraphs();
+    });
+    cv.addEventListener("mouseleave", () => { hoverT = null; updateGraphs(); });
+  });
+  document.querySelectorAll("#winSeg .b").forEach((b) => b.addEventListener("click", () => {
+    win = b.dataset.win;
+    document.querySelectorAll("#winSeg .b").forEach((x) => x.classList.toggle("on", x === b));
+    updateGraphs();
+  }));
+
+  // ------------------------------------------------------------ flight log download (USB)
+  function startDump() {
+    if (S.mode !== "fc") return;
+    dump = { lines: [], started: false, timer: 0 };
+    log("SYS", "Downloading flight log", "");
+    send("RAWOFF");
+    setTimeout(() => send("DUMP"), 200);
+    dump.timer = setTimeout(finishDump, 8000);
+  }
+  function dumpLine(line) {
+    clearTimeout(dump.timer);
+    dump.timer = setTimeout(finishDump, 4000);
+    if (line.includes("FLASH DUMP START")) { dump.started = true; return; }
+    if (line.includes("FLASH DUMP END")) { finishDump(line); return; }
+    if (dump.started) dump.lines.push(line);
+  }
+  function finishDump(end) {
+    const d = dump;
+    if (!d) return;
+    clearTimeout(d.timer);
+    dump = null;
+    send("RAWON");
+    if (!d.started) { log("SYS", "No dump received (rocket must be on USB and not flying)", "bad"); return; }
+    save("flight-log-" + stamp() + ".txt", "# FLASH DUMP START\n" + d.lines.join("\n") + "\n" + (typeof end === "string" ? end : "# FLASH DUMP END (incomplete)") + "\n");
+    log("SYS", "Saved flight log, " + d.lines.length + " packets", "ok");
+  }
+  function stamp() {
+    const d = new Date(), p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes());
+  }
+  function save(name, text) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+
+  function resetSession() {
+    S.fast = S.status = S.orient = null;
+    S.flight = newFlight(); S.hist = []; S.rx = []; S.lastRx = 0; S.rssi = S.snr = null; S.tsOff = 0; S.lastT = null;
+    S.stats = { good: 0, byType: {}, bad: 0, why: {}, gaps: 0, resets: 0, lastBad: "" };
+    S.lastSeq = {}; S.fix = null;
+    trk.clear();
+  }
+
+  // ------------------------------------------------------------ demo (simulated PRS2 flight)
+  const THRUST = [[0, 0], [0.02, 61.9], [0.05, 68.6], [0.1, 66.8], [0.2, 66.2], [0.3, 65.3], [0.5, 63.1], [0.7, 60.9], [1, 54.1], [1.3, 45.2], [1.6, 32.2], [1.9, 17.9], [2.1, 5.5], [2.2, 2.2], [2.3, 0]];
+  const thrustAt = (t) => {
+    if (t <= 0 || t >= 2.3) return 0;
+    for (let i = 1; i < THRUST.length; i++) if (t <= THRUST[i][0]) return THRUST[i - 1][1] + (THRUST[i][1] - THRUST[i - 1][1]) * (t - THRUST[i - 1][0]) / (THRUST[i][0] - THRUST[i - 1][0]);
+    return 0;
+  };
+  let demo = null;
+  function startDemo() {
+    if (port) disconnect();
+    resetSession();
+    S.mode = "demo";
+    demo = { t: 0, ph: PH.IDLE, alt: 0, v: 0, m: 0.709, launch: null, arm: null, apo: null, maxAlt: 0, peak: 0, sq: { 1: 0, 2: 0, 3: 0, 7: 0 }, bytes: 0,
+      lf: -1, ls: -1, lo: -1, v5: false, rec: false, cam: false, tilt: 0.04, roll: 0 };
+    log("SYS", "Demo: simulated PRS2 flight. Press ARM - it launches 5 s later.", "");
+    demo.timer = setInterval(demoTick, 50);
+  }
+  function stopDemo() { if (demo) clearInterval(demo.timer); demo = null; S.mode = null; log("SYS", "Demo stopped", ""); }
+  function demoCommand(cmd) {
+    const d = demo, fly = d.ph >= PH.BOOST && d.ph <= PH.CHUTE;
+    const ack = (r) => { log("CMD", CMD[cmd], "cmd"); setTimeout(() => log("ACK", CMD[cmd] + ": " + ACK[r], r ? "warn" : "ok"), 150); };
+    if (fly && cmd !== 9 && cmd !== 10) return ack(4);
+    if (cmd === 12) { Object.assign(d, { ph: PH.ARMED, arm: d.t, alt: 0, v: 0, m: 0.709, launch: null, apo: null, maxAlt: 0, peak: 0, v5: true, cam: true, tilt: 0.04 }); demoEvent(PH.ARMED, 3); }
+    if (cmd === 13) Object.assign(d, { ph: PH.IDLE, v5: false, cam: false, rec: false });
+    if (cmd === 7) d.v5 = true;
+    if (cmd === 8) Object.assign(d, { v5: false, cam: false });
+    ack(0);
+  }
+  function demoEvent(phase, reason) {
+    const d = demo;
+    onPacket({ type: T.EVENT, seq: d.sq[7]++, ts: Math.round(d.t * 1000), phase, reason, altM: d.alt, maxAltM: d.maxAlt, peakG: d.peak, vsMs: d.v, flightS: d.launch === null ? 0 : d.t - d.launch });
+  }
+  function quat(tilt, roll) {          // tilt about X, then spin about the body axis (Y)
+    const a = tilt / 2, b = roll / 2;
+    return { qw: Math.cos(a) * Math.cos(b), qx: Math.sin(a) * Math.cos(b), qy: Math.cos(a) * Math.sin(b), qz: -Math.sin(a) * Math.sin(b) };
+  }
+  function demoTick() {
+    const d = demo, g0 = 9.80665, sp = Number($("demoSpeed").value);
+    for (let k = 0; k < sp * 5; k++) {
+      const dt = 0.01;
+      d.t += dt;
+      if (d.ph === PH.ARMED && d.t - d.arm >= 5) { d.ph = PH.BOOST; d.launch = d.t; d.rec = true; demoEvent(PH.BOOST, 0); }
+      const tf = d.launch === null ? -1 : d.t - d.launch;
+      const thrust = tf >= 0 ? thrustAt(tf) : 0;
+      if (tf >= 0 && tf < 2.3) d.m = 0.709 - 0.054 * tf / 2.3;
+      const kd = d.ph >= PH.CHUTE ? 0.22 : 4.9e-4;
+      const drag = -Math.sign(d.v) * kd * d.v * d.v;
+      let acc = 0, spec = 1;
+      if (d.ph >= PH.BOOST && d.ph < PH.LANDED) {
+        acc = (thrust + drag) / d.m - g0;
+        spec = (thrust + drag) / d.m / g0;
+        d.v += acc * dt; d.alt += d.v * dt;
+        d.peak = Math.max(d.peak, Math.abs(spec)); d.maxAlt = Math.max(d.maxAlt, d.alt);
+        if (d.ph <= PH.COAST) d.tilt = Math.min(1.0, 0.04 + Math.max(0, tf - 0.5) * 0.09);  // weathercocking
+        else d.tilt = 1.45 + 0.35 * Math.sin(d.t * 1.7);                                   // swinging under canopy
+        d.roll += dt * (d.ph === PH.BOOST ? 3 : 0.6);
+        if (d.alt <= 0 && tf > 1) {
+          Object.assign(d, { alt: 0, v: 0, ph: PH.LANDED, tilt: 1.57 }); d.peak = Math.max(d.peak, 4.6); demoEvent(PH.LANDED, 0);
+          setTimeout(() => { if (demo) Object.assign(demo, { rec: false, cam: false }); }, 10000 / sp);
+        }
+      }
+      if (d.ph === PH.BOOST && tf > 2.25) { d.ph = PH.COAST; demoEvent(PH.COAST, 0); }
+      if (d.ph === PH.COAST && d.v < -2) { d.ph = PH.DESCENT; d.apo = d.t; demoEvent(PH.DESCENT, 1); }
+      if (d.ph === PH.DESCENT && d.t - d.apo > 0.6) { d.ph = PH.CHUTE; d.peak = Math.max(d.peak, 8.7); demoEvent(PH.CHUTE, 0); }
+
+      const fly = d.ph >= PH.BOOST && d.ph < PH.LANDED, ts = Math.round(d.t * 1000);
+      if (d.lf < 0 || d.t - d.lf >= (d.ph === PH.BOOST || d.ph === PH.COAST ? 0.125 : d.ph === PH.IDLE ? 1 : 0.25)) {
+        d.lf = d.t;
+        const n = (s) => (Math.random() - 0.5) * s;
+        const sg = !d.v5 ? 0 : fly ? spec + (d.ph === PH.BOOST ? n(0.8) : n(0.05)) : 1 + n(0.02);
+        const fix = d.t > 6, drift = d.launch === null ? 0 : Math.min(d.t - d.launch, 125) * 2.4;
+        const q = quat(d.tilt, d.roll);
+        const fx = d.v5 ? (fly ? Math.sin(d.tilt) * 0.2 + n(0.05) : n(0.01)) : 0;
+        onPacket({ type: T.FAST, seq: d.sq[1]++, ts, lat: fix ? 38.15203 + drift / 111000 : 0, lon: fix ? -97.93102 + drift * 0.7 / 87500 : 0,
+          altM: d.alt + n(0.3), ax: fx, ay: sg, az: d.v5 ? n(0.04) : 0, g: Math.hypot(fx, sg), gx: d.v5 ? n(4) + (d.ph >= PH.CHUTE && fly ? 40 * Math.cos(d.t * 1.7) : 0) : 0,
+          gy: d.v5 ? (fly ? (d.ph === PH.BOOST ? 170 : 35) : 0) + n(3) : 0, gz: d.v5 ? n(4) : 0,
+          pressure: Math.round(101325 * Math.pow(1 - d.alt / 44330, 5.255)),
+          status: (d.rec ? ST.REC : 0) | (d.v5 ? ST.V5 | ST.IMU | ST.BARO : 0) | (fix ? ST.FIX : 0) | ST.GPS | ST.FLASH | ST.LORA,
+          sats: fix ? 11 : Math.min(5, Math.floor(d.t)), phase: d.ph, flags2: F2.GAUGE | (d.ph === PH.ARMED ? F2.ARMED : 0) | (d.cam ? F2.CAM : 0), vsMs: d.v });
+        if (d.v5 && (d.lo < 0 || d.t - d.lo >= 0.5)) { d.lo = d.t; onPacket(Object.assign({ type: T.ORIENT, seq: d.sq[3]++, ts, converged: d.t - (d.arm || 0) > 2 }, q)); }
+      }
+      if (d.ls < 0 || d.t - d.ls >= 2) {
+        d.ls = d.t;
+        if (d.rec) d.bytes += 2 * (d.ph === PH.BOOST || d.ph === PH.COAST ? 1000 : 260);
+        onPacket({ type: T.STATUS, seq: d.sq[2]++, ts, battMv: Math.round(4080 - d.t * 0.6), flashPct: d.rec ? Math.min(70, 12 + Math.round((d.t - (d.launch || d.t)) * 0.4)) : 12,
+          rssi: -58 - Math.min(42, Math.round(d.alt / 18)), snr: 9 - Math.round(d.alt / 150), sats: 11, status: 0,
+          flashBytes: d.bytes, flashErrors: 0, unix: 1796000000 + Math.round(d.t) });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ wiring
+  $("btnConnect").addEventListener("click", connect);
+  if (!("serial" in navigator)) { $("btnConnect").disabled = true; $("btnConnect").title = "Web Serial needs Chrome or Edge"; }
+  $("btnDemo").addEventListener("click", () => (S.mode === "demo" ? stopDemo() : startDemo()));
+  $("btnSave").addEventListener("click", () => save("session-" + stamp() + ".txt", "# PRS-2 ground station session " + new Date().toISOString() + "\n" + S.raw.join("\n") + "\n"));
+  $("btnArm").addEventListener("click", () => {
+    const f = S.fast;
+    if (!f) return;
+    if (f.phase === PH.ARMED || f.phase === PH.LANDED) return command(13);
+    const bad = checks().filter((c) => c[1] === false || c[1] === 0).map((c) => "  " + c[0] + (c[2] ? " (" + c[2] + ")" : ""));
+    if (confirm("Arm the rocket?\n\nPowers sensors and camera; launch detection goes live." + (bad.length ? "\n\nNot ready:\n" + bad.join("\n") : ""))) command(12);
+  });
+  document.querySelectorAll("[data-cmd]").forEach((b) => b.addEventListener("click", () => {
+    const c = Number(b.dataset.cmd);
+    if (c === 1 && !confirm("Erase the flight log on the rocket?")) return;
+    command(c);
+  }));
+  $("btnDump").addEventListener("click", startDump);
+  const con = () => { const v = $("conIn").value.trim(); if (v && send(v)) { log("USB", "> " + v, "cmd"); $("conIn").value = ""; } };
+  $("conSend").addEventListener("click", con);
+  $("conIn").addEventListener("keydown", (e) => { if (e.key === "Enter") con(); });
+  $("btnClearLog").addEventListener("click", () => { $("logBody").innerHTML = ""; });
+  $("btnClearTrack").addEventListener("click", () => trk.clear());
+  $("mapCoords").addEventListener("click", () => { if (S.fix) navigator.clipboard.writeText(S.fix.lat.toFixed(7) + ", " + S.fix.lon.toFixed(7)).then(() => log("MAP", "Coordinates copied", "")); });
+  $("btnMe").addEventListener("click", () => {
+    if (!navigator.geolocation) return log("MAP", "Location not available in this browser", "bad");
+    $("btnMe").classList.add("on");
+    navigator.geolocation.watchPosition((p) => { S.me = { lat: p.coords.latitude, lon: p.coords.longitude }; trk.me(S.me); },
+      (e) => log("MAP", "Location unavailable: " + e.message, "warn"), { enableHighAccuracy: true });
+  });
+
+  buildTele();
+  buildRocket();
+  if (location.hash === "#demo") { startDemo(); setTimeout(() => demo && demoCommand(12), 1500); }
+
+  function tick() {
+    updateTop();
+    updatePhases();
+    updateTele();
+    updateRocket();
+    updateArm();
+    updateEvents();
+    updateAttText();
+    updateMapInfo();
+    $("btnDump").disabled = S.mode !== "fc";
+    $("console").hidden = S.mode !== "fc";
+    $("cmdNote").textContent = S.pending.size ? S.pending.size + " awaiting ack" : "";
+  }
+  tick();
+  setTimeout(() => trk.invalidate && trk.invalidate(), 300);
+  setInterval(tick, 250);
+  setInterval(() => { if (hoverT === null) updateGraphs(); }, 500);
+  (function loop() { att.frame(); requestAnimationFrame(loop); })();
+  window.addEventListener("resize", () => { if (trk.invalidate) trk.invalidate(); updateGraphs(); });
+  log("SYS", "Ready. Connect the ground station (or the rocket over USB).", "");
+})();
+</script>
+</body>
+</html>

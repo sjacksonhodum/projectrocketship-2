@@ -40,7 +40,7 @@ SATELLITE_TILES = (
 
 
 MAGIC = b"\xA5\x5A"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2  # see shared/packet.h. The web app (ground_station.html) replaces this tool.
 PACKET_FAST = 0x01
 PACKET_STATUS = 0x02
 PACKET_ORIENTATION = 0x03
@@ -54,13 +54,15 @@ PACKET_NAMES = {
     PACKET_ORIENTATION: "orientation",
     PACKET_ACK: "ack",
     PACKET_ALERT: "alert",
+    0x07: "event",
 }
 PACKET_LENGTHS = {
-    PACKET_FAST: 40,
+    PACKET_FAST: 44,
     PACKET_STATUS: 32,
     PACKET_ORIENTATION: 22,
     PACKET_ACK: 12,
     PACKET_ALERT: 46,
+    0x07: 24,
 }
 
 ALERT_SEVERITY_NAMES = {0: "INFO", 1: "WARNING", 2: "CRITICAL"}
@@ -149,7 +151,7 @@ def parse_fast(packet):
     data.update({
         "latitude": int.from_bytes(packet[10:14], "little", signed=True) / 1_000_000.0,
         "longitude": int.from_bytes(packet[14:18], "little", signed=True) / 1_000_000.0,
-        "altitude_m": int.from_bytes(packet[18:20], "little", signed=True) / 100.0,
+        "altitude_m": int.from_bytes(packet[18:20], "little", signed=True) / 10.0,
         "accel_x_g": int.from_bytes(packet[20:22], "little", signed=True) / 1000.0,
         "accel_y_g": int.from_bytes(packet[22:24], "little", signed=True) / 1000.0,
         "accel_z_g": int.from_bytes(packet[24:26], "little", signed=True) / 1000.0,
@@ -239,6 +241,10 @@ def decode_packet(packet):
         return kind, parse_orientation(packet), None
     if packet_type == PACKET_ACK:
         return kind, parse_ack(packet), None
+    if packet_type == 0x07:  # flight-phase EVENT (protocol v2)
+        data = common_fields(packet)
+        data.update({"phase": packet[10], "reason": packet[11]})
+        return kind, data, None
     return kind, parse_alert(packet), None
 
 

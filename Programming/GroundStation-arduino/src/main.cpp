@@ -10,7 +10,6 @@
 #include <Adafruit_SSD1306.h>
 #include <Adafruit_NeoPixel.h>
 
-#define TELEMETRY_DEBUG_ASSERTS
 #include "packet.h"
 
 
@@ -89,6 +88,8 @@ struct GroundState {
   bool gpsFix = false;
   uint8_t gpsSatellites = 0;
   float altitudeM = 0.0f;
+  float maxAltitudeM = 0.0f;
+  uint8_t phase = 0;
   uint16_t batteryMV = 0;
   uint32_t totalGood = 0;
   uint16_t packetRate = 0;
@@ -127,25 +128,19 @@ bool handlePacket(uint8_t* buffer, uint8_t length) {
   }
 
   uint8_t packetType = buffer[3];
-  size_t expected;
-  switch (packetType) {
-    case Telemetry::PACKET_FAST:        expected = Telemetry::FAST_PACKET_SIZE; break;
-    case Telemetry::PACKET_STATUS:      expected = Telemetry::STATUS_PACKET_SIZE; break;
-    case Telemetry::PACKET_ORIENTATION: expected = Telemetry::ORIENTATION_PACKET_SIZE; break;
-    case Telemetry::PACKET_ACK:         expected = Telemetry::ACK_PACKET_SIZE; break;
-    case Telemetry::PACKET_ALERT:       expected = Telemetry::ALERT_PACKET_SIZE; break;
-    default: return false;
-  }
-  if (length != expected) {
+  if (!Telemetry::validPacket(buffer, length)) {
     return false;
   }
 
   if (packetType == Telemetry::PACKET_FAST) {
-    int16_t altCm = static_cast<int16_t>(buffer[18] | (buffer[19] << 8));
-    state.altitudeM = altCm / 100.0f;
+    int16_t altDm = static_cast<int16_t>(buffer[18] | (buffer[19] << 8));
+    state.altitudeM = altDm / 10.0f;
     uint8_t status = buffer[36];
     state.gpsFix = (status & Telemetry::STATUS_GPS_FIX) != 0;
     state.gpsSatellites = buffer[37];
+    state.phase = buffer[38];
+    if (state.phase <= Telemetry::PHASE_ARMED) state.maxAltitudeM = 0.0f;
+    if (state.altitudeM > state.maxAltitudeM) state.maxAltitudeM = state.altitudeM;
   } else if (packetType == Telemetry::PACKET_STATUS) {
     patchStatusRssi(buffer);
     state.batteryMV = static_cast<uint16_t>(buffer[10] | (buffer[11] << 8));
@@ -173,6 +168,11 @@ int hexNibble(char c) {
 }
 
 void handleSerialLine(const char* line) {
+  if (strcmp(line, "PING") == 0) {
+    Serial.print("# GS PONG v");
+    Serial.println(Telemetry::PROTOCOL_VERSION);
+    return;
+  }
   if (strncmp(line, "TX:", 3) != 0) {
     return;
   }
@@ -252,7 +252,9 @@ void updateDisplay(uint32_t now) {
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(0, 0);
 
-  display.println("GROUND STATION");
+  static const char* phaseNames[] = {"IDLE", "ARMED", "BOOST", "COAST", "DESCENT", "CHUTE", "LANDED"};
+  display.print("GS  ");
+  display.println(state.phase < 7 ? phaseNames[state.phase] : "?");
   if (state.linkUp && (now - state.lastRxMs) <= LINK_TIMEOUT_MS) {
     display.print("LINK OK  ");
     display.print(state.packetRate);
@@ -277,7 +279,10 @@ void updateDisplay(uint32_t now) {
     display.println(state.gpsSatellites);
     display.print("ALT ");
     display.print(state.altitudeM * 3.28084f, 0);
-    display.print("ft BATT ");
+    display.print("ft MAX ");
+    display.print(state.maxAltitudeM * 3.28084f, 0);
+    display.println("ft");
+    display.print("BATT ");
     display.print(state.batteryMV / 1000.0f, 2);
     display.println("V");
   }
