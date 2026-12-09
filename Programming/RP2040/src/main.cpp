@@ -5,7 +5,7 @@
 //   - Detects flight phases (src/flight.h): ARMED -> BOOST -> COAST -> DESCENT
 //     -> CHUTE -> LANDED, and starts/stops the camera + flight log by itself.
 //   - Sends telemetry over LoRa, logs to the external I2C EEPROM, and streams
-//     the same packets over USB for the web app (Programming/ground_station.html).
+//     the same packets over USB for the web app (Programming/ground_station_usepythontohost.html).
 //
 // Power
 //   - IDLE (disarmed): 5V rail (sensor board + camera) OFF, 1 Hz telemetry,
@@ -1122,6 +1122,9 @@ void updateRecording(uint32_t now) {
     stopEverything(now);
     sendAlert(T::ALERT_RECORDING_AUTO_STOPPED, T::ALERT_WARNING, "max manual recording time");
   }
+  static bool fullAlerted = false;
+  if (s.logFull && !fullAlerted) sendAlert(T::ALERT_FLASH_FULL, T::ALERT_WARNING, "log full - recording stopped");
+  fullAlerted = s.logFull;
   if (fiveVOffAtMs && static_cast<int32_t>(now - fiveVOffAtMs) >= 0 && !s.recording &&
       !flight.armedOrFlying()) {
     setFiveV(false, now);

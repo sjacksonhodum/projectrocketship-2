@@ -412,7 +412,7 @@ footer { color: var(--muted); font-size: 0.7rem; padding: 10px 0 30px; text-alig
   "use strict";
 
   // Reads protocol v1 dumps (old firmware) and v2 (altitude in decimetres,
-  // flight phase, EVENT packets). ACK/ALERT lines from ground_station.html
+  // flight phase, EVENT packets). ACK/ALERT lines from ground_station_usepythontohost.html
   // session logs are skipped.
   const MAGIC_0 = 0xA5, MAGIC_1 = 0x5A;
   const PACKET_FAST = 0x01, PACKET_STATUS = 0x02, PACKET_ORIENTATION = 0x03, PACKET_EVENT = 0x07;
