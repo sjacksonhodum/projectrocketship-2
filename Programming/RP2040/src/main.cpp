@@ -37,7 +37,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <Adafruit_Sensor.h>
-#include <Adafruit_LSM6DSOX.h>
 #include <Adafruit_NeoPixel.h>
 #include <Adafruit_MAX1704X.h>
 #include <RH_RF95.h>
@@ -108,7 +107,6 @@ const Rates RATES[7] = {
 
 // ============================================================== devices / state
 RH_RF95 rf95(PIN_LORA_CS, PIN_LORA_INT);
-Adafruit_LSM6DSOX imu;
 Adafruit_MAX17048 fuelGauge;
 Adafruit_NeoPixel pixels(LED_COUNT, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800);
 Flight::Detector flight;
@@ -413,38 +411,111 @@ void calibratedQuat(float& w, float& x, float& y, float& z) {
   z = cal0 * q3 + cal1 * q2 - cal2 * q1 + cal3 * q0;
 }
 
-void initIMU() {
-  checkpoint(CP_SENSOR_INIT);
-  s.imuOK = imu.begin_I2C();
-  if (s.imuOK) {
-    imu.setAccelRange(LSM6DS_ACCEL_RANGE_16_G);
-    imu.setGyroRange(LSM6DS_GYRO_RANGE_2000_DPS);
-    imu.setAccelDataRate(LSM6DS_RATE_104_HZ);
-    imu.setGyroDataRate(LSM6DS_RATE_104_HZ);
-  }
-  logf("# IMU %s", s.imuOK ? "OK" : "NOT FOUND");
+// LSM6DSO, driven with raw register access. The Adafruit library ignores I2C
+// errors (a failed read returns stack garbage as data) and its reset waits on
+// the chip with no time limit, so a bus glitch could feed the flight detector
+// junk or hang the loop into a watchdog reboot. Every transfer here is checked
+// and bounded by the Wire timeout, so this is safe to run and re-run in flight.
+constexpr uint8_t IMU_WHO_AM_I = 0x0F, IMU_ID = 0x6C;  // LSM6DSO (and DSOX)
+constexpr uint8_t IMU_CTRL1_XL = 0x10, IMU_CTRL2_G = 0x11, IMU_CTRL3_C = 0x12, IMU_CTRL9_XL = 0x18;
+constexpr uint8_t IMU_OUTX_L_G = 0x22;                  // gyro XYZ then accel XYZ, 12 bytes
+constexpr uint8_t IMU_XL_104HZ_16G = 0x44, IMU_G_104HZ_2000DPS = 0x4C;
+constexpr float   IMU_ACC_MS2   = 0.488e-3f * 9.80665f;   // per LSB at +/-16 g
+constexpr float   IMU_GYRO_RADS = 70e-3f * 0.0174532925f; // per LSB at +/-2000 dps
+constexpr uint8_t IMU_FAIL_READS  = 10;   // 100 ms of failed reads = lost
+constexpr uint8_t IMU_STUCK_READS = 25;   // identical output this long = chip stopped sampling
+constexpr uint32_t IMU_RETRY_MS   = 250;
+
+uint8_t imuAddr = 0x6A;
+uint8_t imuBadReads = 0, imuSameReads = 0;
+uint8_t imuLastRaw[12];
+uint32_t lastImuUs = 0, imuRetryMs = 0, imuAlertMs = 0;
+
+bool imuWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(imuAddr);
+  Wire.write(reg);
+  Wire.write(v);
+  return Wire.endTransmission() == 0;
 }
 
-uint8_t imuBadReads = 0;
-uint32_t lastImuUs = 0;
+bool imuRead(uint8_t reg, uint8_t* buf, uint8_t n) {
+  Wire.beginTransmission(imuAddr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(imuAddr, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+
+// Finds the chip (SA0 low or high) and writes the full config, then reads it
+// back. Also how a chip that browned out (and reset to power-down) is revived.
+bool imuConfigure() {
+  static const uint8_t addrs[2] = {0x6A, 0x6B};
+  for (uint8_t a : addrs) {
+    imuAddr = a;
+    uint8_t id = 0, c1 = 0, c2 = 0;
+    if (!imuRead(IMU_WHO_AM_I, &id, 1) || id != IMU_ID) continue;
+    bool ok = imuWrite(IMU_CTRL3_C, 0x44) &&               // block data update + auto-increment
+              imuWrite(IMU_CTRL9_XL, 0xE2) &&              // I3C off
+              imuWrite(IMU_CTRL1_XL, IMU_XL_104HZ_16G) &&
+              imuWrite(IMU_CTRL2_G, IMU_G_104HZ_2000DPS) &&
+              imuRead(IMU_CTRL1_XL, &c1, 1) && imuRead(IMU_CTRL2_G, &c2, 1);
+    if (ok && c1 == IMU_XL_104HZ_16G && c2 == IMU_G_104HZ_2000DPS) {
+      imuBadReads = imuSameReads = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+void initIMU() {
+  checkpoint(CP_SENSOR_INIT);
+  s.imuOK = imuConfigure();
+  logf(s.imuOK ? "# IMU OK (0x%02X)" : "# IMU NOT FOUND", imuAddr);
+}
+
+void sendAlert(T::AlertCode code, T::AlertSeverity sev, const char* msg);
 
 void updateIMU(uint32_t now) {
-  if (!s.imuOK) return;
-  sensors_event_t a, g;
-  imu.getEvent(&a, &g, nullptr);
-
-  // A failed I2C read comes back as all zeros, which a real accelerometer
-  // never reports. Too many in a row = sensor gone.
-  if (a.acceleration.x == 0.0f && a.acceleration.y == 0.0f && a.acceleration.z == 0.0f) {
-    if (++imuBadReads >= 20) {
-      s.imuOK = false;
-      imuBadReads = 0;
+  if (!s.fiveV) return;
+  if (!s.imuOK) {
+    // Lost (or never found): keep trying to bring it back, in flight too.
+    if (now - imuRetryMs >= IMU_RETRY_MS) {
+      imuRetryMs = now;
+      if (imuConfigure()) {
+        s.imuOK = true;
+        logf("# IMU recovered");
+      }
     }
     return;
   }
+
+  uint8_t raw[12];
+  bool ok = imuRead(IMU_OUTX_L_G, raw, 12);
+  if (ok) {
+    // A live sensor always has noise in the low bits: identical output for
+    // 250 ms means it reset to power-down and stopped sampling.
+    imuSameReads = memcmp(raw, imuLastRaw, 12) == 0 ? imuSameReads + 1 : 0;
+    memcpy(imuLastRaw, raw, 12);
+    bool accelZero = !(raw[6] | raw[7] | raw[8] | raw[9] | raw[10] | raw[11]);  // impossible with gravity
+    if (accelZero || imuSameReads >= IMU_STUCK_READS) ok = false;
+  }
+  if (!ok) {
+    if (++imuBadReads >= IMU_FAIL_READS || imuSameReads >= IMU_STUCK_READS) {
+      s.imuOK = false;
+      imuRetryMs = now;
+      if (!imuAlertMs || now - imuAlertMs >= 10000) {  // a flaky connector can't flood the radio
+        imuAlertMs = now;
+        sendAlert(T::ALERT_SENSOR_FAULT, T::ALERT_CRITICAL, "IMU lost - using baro");
+      }
+    }
+    return;  // never feed a bad sample to the flight detector
+  }
   imuBadReads = 0;
-  s.ax = a.acceleration.x; s.ay = a.acceleration.y; s.az = a.acceleration.z;
-  s.gx = g.gyro.x;         s.gy = g.gyro.y;         s.gz = g.gyro.z;
+
+  auto i16 = [&](uint8_t o) { return static_cast<int16_t>(raw[o] | (raw[o + 1] << 8)); };
+  s.gx = i16(0) * IMU_GYRO_RADS; s.gy = i16(2) * IMU_GYRO_RADS; s.gz = i16(4) * IMU_GYRO_RADS;
+  s.ax = i16(6) * IMU_ACC_MS2;   s.ay = i16(8) * IMU_ACC_MS2;   s.az = i16(10) * IMU_ACC_MS2;
 
   uint32_t us = micros();
   float dt = lastImuUs ? (us - lastImuUs) / 1e6f : 0.0f;
@@ -1432,7 +1503,7 @@ void setup() {
   Wire.setSDA(PIN_SDA);
   Wire.setSCL(PIN_SCL);
   Wire.begin();
-  Wire.setTimeout(100, true);  // no I2C call can hang forever
+  Wire.setTimeout(25, true);   // no I2C call can hang (longest real transfer, a 128 B EEPROM page, is ~12 ms)
 
   s.flashOK = logBegin();
   logf("# EEPROM %s, log at %lu", s.flashOK ? "OK" : "NOT FOUND", (unsigned long)logOffset);
