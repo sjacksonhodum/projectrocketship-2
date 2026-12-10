@@ -49,6 +49,7 @@ constexpr uint8_t FLAG2_BUZZER_MUTED  = 1 << 2;
 constexpr uint8_t FLAG2_WARM_RESTART  = 1 << 3;  // FC rebooted mid-flight and resumed
 constexpr uint8_t FLAG2_LOG_FULL      = 1 << 4;
 constexpr uint8_t FLAG2_CAMERA_REC    = 1 << 5;  // FC believes the camera is recording
+constexpr uint8_t FLAG2_DVR_CONFIRMED = 1 << 6;  // operator confirmed the DVR light is blinking
 
 // Flight phases (FAST.phase, EVENT.phase)
 enum FlightPhase : uint8_t {

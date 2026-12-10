@@ -256,6 +256,7 @@ constexpr uint8_t PF_RECORDING = 1 << 4, PF_5V = 1 << 5, PF_MUTED = 1 << 6, PF_D
 bool dvrWanted = false;
 bool dvrRecording = false;   // what we believe the camera is doing
 bool logOnDvrConfirm = false;  // manual RECORD: log starts once the DVR light is confirmed blinking
+bool dvrConfirmed = false;     // operator saw the light blinking since our last press
 
 void persistToScratch(uint32_t now) {
   uint32_t ds = flight.flightTimeMs(now) / 100;
@@ -804,6 +805,7 @@ void setFiveV(bool on, uint32_t now) {
     dvrRecording = false;       // camera lost power
     dvrWanted = false;
     logOnDvrConfirm = false;
+    dvrConfirmed = false;
   }
 }
 
@@ -1174,7 +1176,8 @@ size_t buildFast(uint8_t* buf, uint16_t seq, uint32_t now) {
   d.flags2 = (s.fuelGaugeOK ? T::FLAG2_FUEL_GAUGE_OK : 0) |
              (flight.phase() == T::PHASE_ARMED ? T::FLAG2_ARMED : 0) |
              (s.muted ? T::FLAG2_BUZZER_MUTED : 0) | (s.warmRestart ? T::FLAG2_WARM_RESTART : 0) |
-             (s.logFull ? T::FLAG2_LOG_FULL : 0) | (dvrRecording ? T::FLAG2_CAMERA_REC : 0);
+             (s.logFull ? T::FLAG2_LOG_FULL : 0) | (dvrRecording ? T::FLAG2_CAMERA_REC : 0) |
+             (dvrConfirmed ? T::FLAG2_DVR_CONFIRMED : 0);
   d.vspeed_dms = clamp16(flight.vspeed() * 10.0f);
   return T::serializeFast(d, seq, now, buf);
 }
@@ -1274,6 +1277,7 @@ void dvrPress(uint32_t now) {
   dvrPulseEndMs = now + DVR_PRESS_MS;
   dvrNextOkMs = now + DVR_MIN_GAP_MS;
   dvrRecording = !dvrRecording;
+  dvrConfirmed = false;
   logf("# camera button pressed -> should now be %s", dvrRecording ? "RECORDING" : "stopped");
 }
 
@@ -1423,7 +1427,8 @@ T::AckResult handleCommand(uint8_t cmd, uint32_t param, uint32_t now) {
       dvrWanted = true;
       fiveVOffAtMs = 0;
       manualSessionMs = now;
-      logOnDvrConfirm = true;
+      if (dvrConfirmed && dvrRecording) startLogging(now);  // DVR already confirmed (e.g. at ARM): no new press
+      else logOnDvrConfirm = true;
       return s.flashOK ? T::ACK_APPLIED : T::ACK_REFUSED;
     case T::CMD_STOP_RECORDING:
       stopEverything(now);
@@ -1455,6 +1460,7 @@ T::AckResult handleCommand(uint8_t cmd, uint32_t param, uint32_t now) {
       // again if that isn't what we want.
       if (!s.fiveV) return T::ACK_IGNORED;
       dvrRecording = param != 0;
+      dvrConfirmed = dvrRecording && dvrWanted;
       logf("# DVR reported %s (want %s)", dvrRecording ? "recording" : "not recording", dvrWanted ? "recording" : "stopped");
       if (dvrRecording && dvrWanted && logOnDvrConfirm) startLogging(now);  // confirmed: log from here
       return T::ACK_APPLIED;

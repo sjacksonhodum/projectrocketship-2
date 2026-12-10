@@ -317,7 +317,7 @@ td { border-bottom: 1px solid #1a1f25; }
   const T = { FAST: 1, STATUS: 2, ORIENT: 3, COMMAND: 4, ACK: 5, ALERT: 6, EVENT: 7 };
   const SIZE = { 1: 44, 2: 32, 3: 22, 4: 14, 5: 12, 6: 46, 7: 24 };
   const ST = { REC: 1, V5: 2, FIX: 4, GPS: 8, BARO: 16, IMU: 32, FLASH: 64, LORA: 128 };
-  const F2 = { GAUGE: 1, ARMED: 2, MUTED: 4, WARM: 8, FULL: 16, CAM: 32 };
+  const F2 = { GAUGE: 1, ARMED: 2, MUTED: 4, WARM: 8, FULL: 16, CAM: 32, DVROK: 64 };
   const PH = { IDLE: 0, ARMED: 1, BOOST: 2, COAST: 3, DESCENT: 4, CHUTE: 5, LANDED: 6 };
   const PHASE_NAMES = ["Idle", "Armed", "Boost", "Coast", "Descent", "Chute", "Landed"];
   const EVENT_NAMES = { 2: "Launch", 3: "Burnout", 4: "Apogee", 5: "Chute", 6: "Landed" };
@@ -1556,7 +1556,7 @@ td { border-bottom: 1px solid #1a1f25; }
     const c = Number(b.dataset.cmd);
     if (c === 1 && !confirm("Erase the flight log on the rocket?")) return;
     command(c);
-    if (c === 2 && S.mode !== "demo") dvrOpen(false);
+    if (c === 2 && S.mode !== "demo" && !(S.fast && S.fast.flags2 & F2.DVROK && S.fast.status & ST.V5)) dvrOpen(false);
     if (c === 3) dvrClose();
   }));
   $("btnDump").addEventListener("click", startDump);
