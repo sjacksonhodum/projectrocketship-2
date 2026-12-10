@@ -32,7 +32,14 @@ button, input, select { font: inherit; color: inherit; }
 .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 [hidden] { display: none !important; }
 
-#app { display: grid; grid-template-rows: 34px 28px minmax(0, 1fr); height: 100vh; }
+#app { display: grid; grid-template-rows: 34px 28px auto minmax(0, 1fr); height: 100vh; }
+#armBanner { display: flex; gap: 0; border-bottom: 1px solid var(--line); }
+#armBanner > div { flex: 1; padding: 9px 16px; font-size: 20px; font-weight: 800; letter-spacing: .02em; text-transform: uppercase; }
+#armBanner small { display: block; font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; opacity: .85; }
+#armBanner .ok { background: #173a20; color: #b8f0c2; }
+#armBanner .info { background: #13324a; color: #b9def5; }
+#armBanner .warn { background: #43320e; color: #ffd98a; }
+#armBanner .bad { background: #4a1416; color: #ffc2c4; animation: dvrPulse 1s ease-in-out infinite; }
 
 /* ---------- top bar ---------- */
 #top { display: flex; align-items: stretch; background: var(--head); border-bottom: 1px solid var(--line); }
@@ -225,6 +232,7 @@ td { border-bottom: 1px solid #1a1f25; }
   </div>
 
   <div id="phases"></div>
+  <div id="armBanner" hidden><div id="abLog"></div><div id="abDvr"></div></div>
 
   <div id="main">
     <section class="panel" id="tele" style="grid-area: tele">
@@ -568,7 +576,7 @@ td { border-bottom: 1px solid #1a1f25; }
     const rt = rocketT(d.ts);
     S.lastT = rt;
     S.fast = d;
-    if (S.mode !== "demo") dvrWatch(d);
+    if (S.mode !== "demo") dvrWatch(d); else armBanner(d);
     if (prev && prev.phase !== d.phase) {
       if (d.phase <= PH.ARMED && S.flight.ev[PH.BOOST]) { S.flight = newFlight(); trk.newFlight(); }
       log("PHASE", PHASE_NAMES[d.phase] || "?", d.phase >= PH.BOOST ? "ok" : "");
@@ -677,6 +685,21 @@ td { border-bottom: 1px solid #1a1f25; }
     if (dvr.open && (f.phase >= PH.BOOST || (dvr.sawV5 && !v5))) dvrClose();  // launched, or 5V turned off
     dvr.lastCam = cam;
     dvrHint();
+    armBanner(f);
+  }
+
+  // Big strip while armed: what the flight log and DVR will do at launch.
+  function armBanner(f) {
+    const show = f.phase === PH.ARMED;
+    $("armBanner").hidden = !show;
+    if (!show) return;
+    const box = (id, cls, big, small) => { const e = $(id); e.className = cls; e.innerHTML = big + "<small>" + small + "</small>"; };
+    if (!(f.status & ST.FLASH)) box("abLog", "bad", "Log will NOT record", "Log chip not found - this flight won't be saved");
+    else if (f.flags2 & F2.FULL) box("abLog", "bad", "Log will NOT record", "Log chip is full - download and clear it first");
+    else if (f.status & ST.REC) box("abLog", "ok", "Logging now", "Flight log is recording");
+    else box("abLog", "warn", "Not logging yet", "Press Record right before lighting the motor (it also starts by itself at launch)");
+    if (f.flags2 & F2.DVROK) box("abDvr", "ok", "DVR recording", "Confirmed blinking");
+    else box("abDvr", "warn", "DVR not confirmed", "Check the DVR light is blinking");
   }
 
   // ------------------------------------------------------------ helpers
