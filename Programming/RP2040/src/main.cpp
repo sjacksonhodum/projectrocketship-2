@@ -78,7 +78,7 @@ constexpr uint32_t TICK_ACTIVE_MS           = 10;     // armed / flying: 100 Hz 
 constexpr uint32_t TICK_IDLE_MS             = 25;     // idle / landed
 
 constexpr bool     DVR_START_ON_ARM         = true;   // camera rolls from ARM, not launch (no missed first second)
-constexpr uint32_t DVR_BOOT_MS              = 4000;   // camera boot time after 5V on before the button works
+constexpr uint32_t DVR_BOOT_MS              = 9000;   // camera boot time after 5V on before the button works (a press before this is ignored)
 constexpr uint32_t DVR_PRESS_MS             = 1000;
 constexpr uint32_t DVR_MIN_GAP_MS           = 1200;
 
@@ -1399,7 +1399,7 @@ T::AckResult cmdDisarm(uint32_t now) {
   crumb(CR_DISARM);
   stopLogging(now);
   dvrWanted = false;
-  if (s.fiveV) fiveVOffAtMs = now + DVR_BOOT_MS + 2000;  // let the camera finish its file
+  if (s.fiveV) fiveVOffAtMs = now + 6000;  // let the camera finish its file
   return T::ACK_APPLIED;
 }
 
