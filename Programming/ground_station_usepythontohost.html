@@ -183,10 +183,18 @@ td { border-bottom: 1px solid #1a1f25; }
 
 .empty { white-space: pre-line; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--faint); text-align: center; padding: 20px; pointer-events: none; }
 
-#dvrAsk { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 10px;
-  padding: 10px 12px 10px 14px; background: var(--head); border: 1px solid var(--warn); border-radius: 4px; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
-#dvrAsk .q { font-weight: 600; }
-#dvrAsk .h { color: var(--dim); }
+#dvrAsk { position: fixed; inset: 0; z-index: 100000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.72); }
+#dvrAsk .box { width: min(640px, 92vw); padding: 30px 34px 28px; background: var(--panel); border: 3px solid var(--warn); border-radius: 6px;
+  box-shadow: 0 0 0 1px #000, 0 20px 60px rgba(0,0,0,.6); text-align: center; animation: dvrPulse 1.2s ease-in-out infinite; }
+#dvrAsk h1 { margin: 0 0 10px; font-size: 34px; line-height: 1.1; font-weight: 800; letter-spacing: .02em; color: var(--warn); text-transform: uppercase; }
+#dvrAsk .q { font-size: 20px; font-weight: 600; margin-bottom: 6px; }
+#dvrAsk .h { font-size: 15px; color: var(--dim); min-height: 20px; margin-bottom: 22px; }
+#dvrAsk .btns { display: flex; gap: 14px; }
+#dvrAsk button { flex: 1; padding: 18px 10px; font-size: 19px; font-weight: 700; border-radius: 5px; cursor: pointer; border: 2px solid; }
+#dvrAsk button:disabled { opacity: .35; cursor: default; }
+#dvrBlink { background: #173a20; border-color: var(--ok) !important; color: #b8f0c2; }
+#dvrNot { background: #3d1a1b; border-color: var(--bad) !important; color: #ffc2c4; }
+@keyframes dvrPulse { 50% { border-color: #7a5a17; } }
 
 @media (max-width: 1180px), (max-height: 640px) {
   body { overflow: auto; }
@@ -288,9 +296,15 @@ td { border-bottom: 1px solid #1a1f25; }
     </section>
   </div>
   <div id="dvrAsk" hidden>
-    <div><div class="q">Look at the DVR board light</div><div class="h" id="dvrAskHint"></div></div>
-    <button class="b" id="dvrBlink">Blinking (recording)</button>
-    <button class="b" id="dvrNot">Not blinking</button>
+    <div class="box">
+      <h1 id="dvrAskTitle">Is the DVR recording?</h1>
+      <div class="q">Look at the DVR board light.</div>
+      <div class="h" id="dvrAskHint"></div>
+      <div class="btns">
+        <button id="dvrBlink">Blinking<br><span style="font-size:14px;font-weight:500">recording</span></button>
+        <button id="dvrNot">Not blinking<br><span style="font-size:14px;font-weight:500">press it again</span></button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -599,7 +613,12 @@ td { border-bottom: 1px solid #1a1f25; }
     S.pending.set(seq, p);
     const attempt = () => {
       if (!S.pending.has(seq)) return;
-      if (p.tries++ >= 4) { S.pending.delete(seq); log("CMD", CMD[cmd] + ": no acknowledgement after 4 tries", "bad"); return; }
+      if (p.tries++ >= 4) {
+        S.pending.delete(seq);
+        log("CMD", CMD[cmd] + ": no acknowledgement after 4 tries", "bad");
+        if (cmd === 2 || cmd === 12) dvrClose();
+        return;
+      }
       send("TX:" + hex(buildCommand(seq, cmd, param || 0)));
       // random spacing so retries can't lock in step with the rocket's TX schedule
       p.timer = setTimeout(attempt, 1300 + Math.random() * 700);
@@ -618,36 +637,46 @@ td { border-bottom: 1px solid #1a1f25; }
   }
 
   // ------------------------------------------------------------ DVR check
-  // The FC can't see the DVR board, it only counts its own button presses. Each
-  // time it presses, ask what the light is doing; if the answer differs from
-  // what it wanted, the FC presses again and we ask again until they agree.
-  const dvr = { timer: 0, lastCam: null };
-  function dvrSchedule(ms) {
-    clearTimeout(dvr.timer);
-    dvrHide();
-    dvr.timer = setTimeout(dvrShow, ms);
-  }
-  function dvrShow() {
-    const f = S.fast;
-    if (!f || stale() || !(f.status & ST.V5) || f.phase >= PH.BOOST) return;
-    $("dvrAskHint").textContent = f.flags2 & F2.CAM ? "It should be recording now." : "It should be stopped now.";
+  // The FC can't see the DVR board, it only counts its own button presses. When
+  // recording starts (Record or Arm) ask what the light is doing. "Not blinking"
+  // makes the FC press again; "Blinking" sends no press and starts the log.
+  const dvr = { open: false, sawV5: false, waitUntil: 0, timer: 0, lastCam: null };
+  function dvrOpen(arm) {
+    dvr.open = true;
+    dvr.sawV5 = false;
+    dvr.waitUntil = 0;
+    $("dvrAskTitle").textContent = arm ? "Armed - be sure to record!" : "Is the DVR recording?";
     $("dvrAsk").hidden = false;
+    dvrHint();
   }
-  function dvrHide() { $("dvrAsk").hidden = true; }
+  function dvrClose() {
+    dvr.open = false;
+    clearTimeout(dvr.timer);
+    $("dvrAsk").hidden = true;
+  }
+  function dvrHint() {
+    if (!dvr.open) return;
+    const f = S.fast, waiting = now() < dvr.waitUntil;
+    $("dvrBlink").disabled = $("dvrNot").disabled = waiting;
+    $("dvrAskHint").textContent = waiting ? "Pressing the DVR button again - check the light in a moment..."
+      : f && f.flags2 & F2.CAM ? "Button pressed. Is the light blinking?"
+      : "Waiting for the DVR board to boot (about 9 s), then the button gets pressed.";
+  }
   function dvrAnswer(blinking) {
-    dvrHide();
-    const want = !!(S.fast && S.fast.flags2 & F2.CAM);
-    command(14, blinking ? 1 : 0, (r) => {
-      if (r !== 0) return;
-      if (blinking === want) log("DVR", blinking ? "recording confirmed" : "stopped confirmed", "ok");
-      else dvrSchedule(4500);  // FC presses again (button gap + 1 s press), then re-check
-    });
+    command(14, blinking ? 1 : 0);
+    if (blinking) { dvrClose(); log("DVR", "recording confirmed", "ok"); return; }
+    dvr.waitUntil = now() + 5000;  // command delivery + button gap + 1 s press
+    dvrHint();
+    clearTimeout(dvr.timer);
+    dvr.timer = setTimeout(dvrHint, 5100);
   }
   function dvrWatch(f) {
-    const cam = !!(f.status & ST.V5) && !!(f.flags2 & F2.CAM);
-    if (dvr.lastCam !== null && cam !== dvr.lastCam && f.status & ST.V5) dvrSchedule(2500);
-    if (!(f.status & ST.V5)) { clearTimeout(dvr.timer); dvrHide(); }
+    const v5 = !!(f.status & ST.V5), cam = v5 && !!(f.flags2 & F2.CAM);
+    if (dvr.lastCam === false && cam && !dvr.open && f.phase < PH.BOOST) dvrOpen(f.phase === PH.ARMED);
+    if (dvr.open && v5) dvr.sawV5 = true;
+    if (dvr.open && (f.phase >= PH.BOOST || (dvr.sawV5 && !v5))) dvrClose();  // launched, or 5V turned off
     dvr.lastCam = cam;
+    dvrHint();
   }
 
   // ------------------------------------------------------------ helpers
@@ -1521,12 +1550,14 @@ td { border-bottom: 1px solid #1a1f25; }
     if (!f) return;
     if (f.phase === PH.ARMED || f.phase === PH.LANDED) return command(13);
     const bad = checks().filter((c) => c[1] === false || c[1] === 0).map((c) => "  " + c[0] + (c[2] ? " (" + c[2] + ")" : ""));
-    if (confirm("Arm the rocket?\n\nPowers sensors and camera; launch detection goes live." + (bad.length ? "\n\nNot ready:\n" + bad.join("\n") : ""))) command(12);
+    if (confirm("Arm the rocket?\n\nPowers sensors and camera; launch detection goes live.\n\nBE SURE TO RECORD: check the DVR light is blinking before launch." + (bad.length ? "\n\nNot ready:\n" + bad.join("\n") : ""))) { command(12); if (S.mode !== "demo") dvrOpen(true); }
   });
   document.querySelectorAll("[data-cmd]").forEach((b) => b.addEventListener("click", () => {
     const c = Number(b.dataset.cmd);
     if (c === 1 && !confirm("Erase the flight log on the rocket?")) return;
     command(c);
+    if (c === 2 && S.mode !== "demo") dvrOpen(false);
+    if (c === 3) dvrClose();
   }));
   $("btnDump").addEventListener("click", startDump);
   const con = () => { const v = $("conIn").value.trim(); if (v && send(v)) { log("USB", "> " + v, "cmd"); $("conIn").value = ""; } };
