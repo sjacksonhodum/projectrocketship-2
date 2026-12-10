@@ -1273,6 +1273,7 @@ void dvrPress(uint32_t now) {
   dvrPulseEndMs = now + DVR_PRESS_MS;
   dvrNextOkMs = now + DVR_MIN_GAP_MS;
   dvrRecording = !dvrRecording;
+  logf("# camera button pressed -> should now be %s", dvrRecording ? "RECORDING" : "stopped");
 }
 
 // Presses the camera button whenever what we want differs from what it's doing.
