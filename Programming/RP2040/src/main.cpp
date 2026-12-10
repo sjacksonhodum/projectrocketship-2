@@ -85,7 +85,6 @@ constexpr uint32_t DVR_MIN_GAP_MS           = 1200;
 constexpr uint32_t STOP_AFTER_LANDING_MS    = 10000;
 constexpr uint32_t FIVE_V_OFF_AFTER_STOP_MS = 4UL * 60UL * 1000UL;
 constexpr uint32_t BEACON_AFTER_LANDING_MS  = 30000;
-constexpr uint32_t MANUAL_RECORD_DELAY_MS   = 60000;  // log starts when the DVR is confirmed recording, or after this
 constexpr uint32_t MAX_MANUAL_RECORD_MS     = 15UL * 60UL * 1000UL;
 
 constexpr uint8_t  LED_COUNT                = 4;
@@ -256,6 +255,7 @@ inline void checkpoint(Checkpoint cp) { watchdog_hw->scratch[0] = cp; }
 constexpr uint8_t PF_RECORDING = 1 << 4, PF_5V = 1 << 5, PF_MUTED = 1 << 6, PF_DVR = 1 << 7;
 bool dvrWanted = false;
 bool dvrRecording = false;   // what we believe the camera is doing
+bool logOnDvrConfirm = false;  // manual RECORD: log starts once the DVR light is confirmed blinking
 
 void persistToScratch(uint32_t now) {
   uint32_t ds = flight.flightTimeMs(now) / 100;
@@ -803,6 +803,7 @@ void setFiveV(bool on, uint32_t now) {
     s.baroOK = false;
     dvrRecording = false;       // camera lost power
     dvrWanted = false;
+    logOnDvrConfirm = false;
   }
 }
 
@@ -1262,7 +1263,7 @@ void updateBuzzer(uint32_t now) {
 // ============================================================== recording (camera + log)
 bool dvrPulse = false;
 uint32_t dvrPulseEndMs = 0, dvrNextOkMs = 0;
-uint32_t manualRecordAtMs = 0, manualSessionMs = 0, landedAtMs = 0;
+uint32_t manualSessionMs = 0, landedAtMs = 0;
 
 void dvrPress(uint32_t now) {
   if (dvrPulse || static_cast<int32_t>(now - dvrNextOkMs) < 0) return;
@@ -1291,7 +1292,7 @@ void serviceDvr(uint32_t now) {
 }
 
 void startLogging(uint32_t now) {
-  manualRecordAtMs = 0;
+  logOnDvrConfirm = false;
   if (s.recording || !s.flashOK || s.logFull) return;
   s.recording = true;
   crumb(CR_REC_START);
@@ -1299,7 +1300,7 @@ void startLogging(uint32_t now) {
 }
 
 void stopLogging(uint32_t now) {
-  manualRecordAtMs = 0;
+  logOnDvrConfirm = false;
   if (!s.recording) return;
   s.recording = false;
   crumb(CR_REC_STOP);
@@ -1315,7 +1316,6 @@ void stopEverything(uint32_t now) {
 }
 
 void updateRecording(uint32_t now) {
-  if (manualRecordAtMs && static_cast<int32_t>(now - manualRecordAtMs) >= 0) startLogging(now);
 
   uint8_t ph = flight.phase();
   if (ph == T::PHASE_LANDED && (s.recording || dvrWanted) && now - landedAtMs >= STOP_AFTER_LANDING_MS) {
@@ -1423,7 +1423,7 @@ T::AckResult handleCommand(uint8_t cmd, uint32_t param, uint32_t now) {
       dvrWanted = true;
       fiveVOffAtMs = 0;
       manualSessionMs = now;
-      manualRecordAtMs = now + MANUAL_RECORD_DELAY_MS;
+      logOnDvrConfirm = true;
       return s.flashOK ? T::ACK_APPLIED : T::ACK_REFUSED;
     case T::CMD_STOP_RECORDING:
       stopEverything(now);
@@ -1456,7 +1456,7 @@ T::AckResult handleCommand(uint8_t cmd, uint32_t param, uint32_t now) {
       if (!s.fiveV) return T::ACK_IGNORED;
       dvrRecording = param != 0;
       logf("# DVR reported %s (want %s)", dvrRecording ? "recording" : "not recording", dvrWanted ? "recording" : "stopped");
-      if (dvrRecording && dvrWanted && manualRecordAtMs && !s.recording) manualRecordAtMs = now;  // log from here
+      if (dvrRecording && dvrWanted && logOnDvrConfirm) startLogging(now);  // confirmed: log from here
       return T::ACK_APPLIED;
     default:
       return T::ACK_UNKNOWN;
