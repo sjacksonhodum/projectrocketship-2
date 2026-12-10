@@ -92,7 +92,8 @@ enum CommandId : uint8_t {
     CMD_BUZZER_UNMUTE       = 0x0A,
     CMD_DVR_TRIGGER         = 0x0B,
     CMD_ARM                 = 0x0C,
-    CMD_DISARM              = 0x0D
+    CMD_DISARM              = 0x0D,
+    CMD_DVR_STATE           = 0x0E   // param: 1 = DVR light blinking (recording), 0 = not
 };
 
 enum AckResult : uint8_t {

@@ -183,6 +183,11 @@ td { border-bottom: 1px solid #1a1f25; }
 
 .empty { white-space: pre-line; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--faint); text-align: center; padding: 20px; pointer-events: none; }
 
+#dvrAsk { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px 10px 14px; background: var(--head); border: 1px solid var(--warn); border-radius: 4px; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+#dvrAsk .q { font-weight: 600; }
+#dvrAsk .h { color: var(--dim); }
+
 @media (max-width: 1180px), (max-height: 640px) {
   body { overflow: auto; }
   #app { height: auto; }
@@ -282,6 +287,11 @@ td { border-bottom: 1px solid #1a1f25; }
       <div class="pb" id="logBody"></div>
     </section>
   </div>
+  <div id="dvrAsk" hidden>
+    <div><div class="q">Look at the DVR board light</div><div class="h" id="dvrAskHint"></div></div>
+    <button class="b" id="dvrBlink">Blinking (recording)</button>
+    <button class="b" id="dvrNot">Not blinking</button>
+  </div>
 </div>
 
 <script>
@@ -299,7 +309,7 @@ td { border-bottom: 1px solid #1a1f25; }
   const EVENT_NAMES = { 2: "Launch", 3: "Burnout", 4: "Apogee", 5: "Chute", 6: "Landed" };
   const REASONS = ["accel", "baro", "timer", "cmd", "abort"];
   const CMD = { 1: "Clear log", 2: "Start recording", 3: "Stop recording", 4: "Calibrate IMU", 5: "Zero altitude",
-    7: "5V on", 8: "5V off", 9: "Mute buzzer", 10: "Unmute buzzer", 11: "Camera button", 12: "Arm", 13: "Disarm" };
+    7: "5V on", 8: "5V off", 9: "Mute buzzer", 10: "Unmute buzzer", 11: "Camera button", 12: "Arm", 13: "Disarm", 14: "DVR light" };
   const ACK = ["applied", "refused", "ignored", "unknown command", "refused - in flight"];
   const FT = 3.28084;
 
@@ -544,6 +554,7 @@ td { border-bottom: 1px solid #1a1f25; }
     const rt = rocketT(d.ts);
     S.lastT = rt;
     S.fast = d;
+    if (S.mode !== "demo") dvrWatch(d);
     if (prev && prev.phase !== d.phase) {
       if (d.phase <= PH.ARMED && S.flight.ev[PH.BOOST]) { S.flight = newFlight(); trk.newFlight(); }
       log("PHASE", PHASE_NAMES[d.phase] || "?", d.phase >= PH.BOOST ? "ok" : "");
@@ -580,20 +591,20 @@ td { border-bottom: 1px solid #1a1f25; }
   }
 
   // ------------------------------------------------------------ commands
-  function command(cmd) {
+  function command(cmd, param, onDone) {
     if (S.mode === "demo") return demoCommand(cmd);
     if (!writer) { log("CMD", "Not connected", "bad"); return; }
     const seq = (S.seq = (S.seq + 1) & 0xFFFF);
-    const p = { cmd, tries: 0, timer: 0 };
+    const p = { cmd, tries: 0, timer: 0, onDone };
     S.pending.set(seq, p);
     const attempt = () => {
       if (!S.pending.has(seq)) return;
       if (p.tries++ >= 4) { S.pending.delete(seq); log("CMD", CMD[cmd] + ": no acknowledgement after 4 tries", "bad"); return; }
-      send("TX:" + hex(buildCommand(seq, cmd, 0)));
+      send("TX:" + hex(buildCommand(seq, cmd, param || 0)));
       // random spacing so retries can't lock in step with the rocket's TX schedule
       p.timer = setTimeout(attempt, 1300 + Math.random() * 700);
     };
-    log("CMD", CMD[cmd], "cmd");
+    log("CMD", CMD[cmd] + (cmd === 14 ? (param ? ": blinking" : ": not blinking") : ""), "cmd");
     attempt();
   }
 
@@ -603,6 +614,40 @@ td { border-bottom: 1px solid #1a1f25; }
     clearTimeout(p.timer);
     S.pending.delete(d.ackedSeq);
     log("ACK", CMD[p.cmd] + ": " + (ACK[d.result] || "result " + d.result), d.result === 0 ? "ok" : "warn");
+    if (p.onDone) p.onDone(d.result);
+  }
+
+  // ------------------------------------------------------------ DVR check
+  // The FC can't see the DVR board, it only counts its own button presses. Each
+  // time it presses, ask what the light is doing; if the answer differs from
+  // what it wanted, the FC presses again and we ask again until they agree.
+  const dvr = { timer: 0, lastCam: null };
+  function dvrSchedule(ms) {
+    clearTimeout(dvr.timer);
+    dvrHide();
+    dvr.timer = setTimeout(dvrShow, ms);
+  }
+  function dvrShow() {
+    const f = S.fast;
+    if (!f || stale() || !(f.status & ST.V5) || f.phase >= PH.BOOST) return;
+    $("dvrAskHint").textContent = f.flags2 & F2.CAM ? "It should be recording now." : "It should be stopped now.";
+    $("dvrAsk").hidden = false;
+  }
+  function dvrHide() { $("dvrAsk").hidden = true; }
+  function dvrAnswer(blinking) {
+    dvrHide();
+    const want = !!(S.fast && S.fast.flags2 & F2.CAM);
+    command(14, blinking ? 1 : 0, (r) => {
+      if (r !== 0) return;
+      if (blinking === want) log("DVR", blinking ? "recording confirmed" : "stopped confirmed", "ok");
+      else dvrSchedule(4500);  // FC presses again (button gap + 1 s press), then re-check
+    });
+  }
+  function dvrWatch(f) {
+    const cam = !!(f.status & ST.V5) && !!(f.flags2 & F2.CAM);
+    if (dvr.lastCam !== null && cam !== dvr.lastCam && f.status & ST.V5) dvrSchedule(2500);
+    if (!(f.status & ST.V5)) { clearTimeout(dvr.timer); dvrHide(); }
+    dvr.lastCam = cam;
   }
 
   // ------------------------------------------------------------ helpers
@@ -1488,6 +1533,8 @@ td { border-bottom: 1px solid #1a1f25; }
   $("conSend").addEventListener("click", con);
   $("conIn").addEventListener("keydown", (e) => { if (e.key === "Enter") con(); });
   $("btnClearLog").addEventListener("click", () => { $("logBody").innerHTML = ""; });
+  $("dvrBlink").addEventListener("click", () => dvrAnswer(true));
+  $("dvrNot").addEventListener("click", () => dvrAnswer(false));
   $("btnClearTrack").addEventListener("click", () => trk.clear());
   $("mapCoords").addEventListener("click", () => { if (S.fix) navigator.clipboard.writeText(S.fix.lat.toFixed(7) + ", " + S.fix.lon.toFixed(7)).then(() => log("MAP", "Coordinates copied", "")); });
   $("btnMe").addEventListener("click", () => {

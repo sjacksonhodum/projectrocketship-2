@@ -85,7 +85,7 @@ constexpr uint32_t DVR_MIN_GAP_MS           = 1200;
 constexpr uint32_t STOP_AFTER_LANDING_MS    = 10000;
 constexpr uint32_t FIVE_V_OFF_AFTER_STOP_MS = 4UL * 60UL * 1000UL;
 constexpr uint32_t BEACON_AFTER_LANDING_MS  = 30000;
-constexpr uint32_t MANUAL_RECORD_DELAY_MS   = 3000;
+constexpr uint32_t MANUAL_RECORD_DELAY_MS   = 60000;  // log starts when the DVR is confirmed recording, or after this
 constexpr uint32_t MAX_MANUAL_RECORD_MS     = 15UL * 60UL * 1000UL;
 
 constexpr uint8_t  LED_COUNT                = 4;
@@ -1404,7 +1404,7 @@ T::AckResult cmdDisarm(uint32_t now) {
   return T::ACK_APPLIED;
 }
 
-T::AckResult handleCommand(uint8_t cmd, uint32_t now) {
+T::AckResult handleCommand(uint8_t cmd, uint32_t param, uint32_t now) {
   checkpoint(CP_COMMANDS);
   bool flying = flight.inFlight();
   switch (cmd) {
@@ -1450,6 +1450,14 @@ T::AckResult handleCommand(uint8_t cmd, uint32_t now) {
       dvrPress(now);
       dvrWanted = dvrRecording;  // debug press: accept the new state
       return T::ACK_APPLIED;
+    case T::CMD_DVR_STATE:
+      // The operator looked at the DVR light. Believe them; serviceDvr presses
+      // again if that isn't what we want.
+      if (!s.fiveV) return T::ACK_IGNORED;
+      dvrRecording = param != 0;
+      logf("# DVR reported %s (want %s)", dvrRecording ? "recording" : "not recording", dvrWanted ? "recording" : "stopped");
+      if (dvrRecording && dvrWanted && manualRecordAtMs && !s.recording) manualRecordAtMs = now;  // log from here
+      return T::ACK_APPLIED;
     default:
       return T::ACK_UNKNOWN;
   }
@@ -1472,7 +1480,7 @@ void checkRadioCommands(uint32_t now) {
   if (!rf95.recv(buf, &len)) return;
   T::CommandData c;
   if (T::parseCommand(buf, len, c)) {
-    T::AckResult r = handleCommand(c.command, now);
+    T::AckResult r = handleCommand(c.command, c.param, now);
     logf("# radio cmd 0x%02X -> %u", c.command, r);
     sendAck(c.sequence, c.command, r, true);
   }
@@ -1515,14 +1523,14 @@ void handleSerialLine(char* line, uint32_t now) {
     }
     T::CommandData c;
     if (!T::parseCommand(buf, sizeof buf, c)) { logf("# BAD TX (crc/version)"); return; }
-    sendAck(c.sequence, c.command, handleCommand(c.command, now), false);
+    sendAck(c.sequence, c.command, handleCommand(c.command, c.param, now), false);
     return;
   }
 
   for (char* p = line; *p; p++) *p = static_cast<char>(toupper(*p));
   for (auto& t : textCmds) {
     if (strcmp(line, t.name) == 0) {
-      T::AckResult r = handleCommand(t.cmd, now);
+      T::AckResult r = handleCommand(t.cmd, 0, now);
       logf("# %s: %s", t.name, results[r]);
       return;
     }
