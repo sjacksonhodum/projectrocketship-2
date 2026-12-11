@@ -335,16 +335,29 @@ uint32_t civilToUnix(int y, unsigned m, unsigned d, unsigned hh, unsigned mm, un
   return static_cast<uint32_t>(days) * 86400UL + hh * 3600UL + mm * 60UL + ss;
 }
 
+constexpr uint32_t GPS_MAX_HACC_MM = 50000;  // reject positions worse than 50 m
+constexpr uint32_t GPS_FIX_HOLD_MS = 5000;   // ride through brief dropouts
+uint32_t gpsFixMs = 0, gpsHAccM = 0;
+uint8_t gpsFixType = 0;
+
 void handleNavPvt(const uint8_t* p) {
   navPvtCount++;
   uint16_t year = static_cast<uint16_t>(p[4] | (p[5] << 8));
   if ((p[11] & 0x03) == 0x03 && year >= 2020 && year <= 2099) {
     s.gpsUnixTime = civilToUnix(year, p[6], p[7], p[8], p[9], p[10]);
   }
-  bool fix = (p[21] & 0x01) && p[20] >= 3;
+  // A usable position: 2D/3D (or GNSS+DR) fix with a sane accuracy estimate.
+  // gnssFixOK alone lags the module's own fix by ~30 s and flickers near its
+  // accuracy mask, so it isn't required. Short dropouts are held over below.
+  uint8_t fixType = p[20];
+  uint32_t hAccMm = static_cast<uint32_t>(readI32LE(p, 40));
+  gpsFixType = fixType;
+  gpsHAccM = hAccMm / 1000;
+  bool fix = fixType >= 2 && fixType <= 4 && hAccMm <= GPS_MAX_HACC_MM;
   s.sats = p[23] <= 50 ? p[23] : 0;
-  s.gpsFix = fix;
   if (!fix) return;
+  s.gpsFix = true;
+  gpsFixMs = millis();
   double lat = readI32LE(p, 28) / 1.0e7;
   double lon = readI32LE(p, 24) / 1.0e7;
   if (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) {
@@ -403,7 +416,7 @@ void updateGPS(uint32_t now) {
     processUBXByte(static_cast<uint8_t>(Serial1.read()));
   }
   s.gpsOK = ubxEverValid && (now - ubxLastValidMs) < 5000;
-  if (!s.gpsOK) s.gpsFix = false;
+  if (!s.gpsOK || now - gpsFixMs > GPS_FIX_HOLD_MS) s.gpsFix = false;
 }
 
 // ============================================================== IMU + orientation
@@ -1838,7 +1851,7 @@ void loop() {
     lastGpsNag = now;
     if (ubxBytes < 10) logf("# GPS: no data (check GPS wiring on GPIO12/13, 115200 baud)");
     else if (ubxValid == 0) logf("# GPS: data but no valid UBX (baud mismatch / noise), %lu checksum fails", (unsigned long)ubxCkFail);
-    else if (!s.gpsFix) logf("# GPS: link OK, %u sats, no 3D fix yet", s.sats);
+    else if (!s.gpsFix) logf("# GPS: link OK, %u sats, fix type %u, accuracy %lu m - no usable fix yet", s.sats, gpsFixType, (unsigned long)gpsHAccM);
   }
 
   rp2040.wdt_reset();
