@@ -415,8 +415,10 @@ void updateGPS(uint32_t now) {
     ubxBytes++;
     processUBXByte(static_cast<uint8_t>(Serial1.read()));
   }
-  s.gpsOK = ubxEverValid && (now - ubxLastValidMs) < 5000;
-  if (!s.gpsOK || now - gpsFixMs > GPS_FIX_HOLD_MS) s.gpsFix = false;
+  // Signed: a message that completes during this loop has ubxLastValidMs > now,
+  // and the unsigned difference wraps to ~49 days (reported as link lost).
+  s.gpsOK = ubxEverValid && static_cast<int32_t>(now - ubxLastValidMs) < 5000;
+  if (!s.gpsOK || static_cast<int32_t>(now - gpsFixMs) > static_cast<int32_t>(GPS_FIX_HOLD_MS)) s.gpsFix = false;
 }
 
 // ============================================================== IMU + orientation
@@ -1263,6 +1265,7 @@ void backgroundSilent() { if (!bzEvent && bzPattern) bzStart(nullptr, 0, false, 
 void updateBuzzer(uint32_t now) {
   if (!bzPattern) return;
   const Beep& b = bzPattern[bzIndex];
+  if (static_cast<int32_t>(now - bzPhaseMs) < 0) return;  // beep() started later in this loop
   if (bzOn) {
     if (now - bzPhaseMs >= b.on) { bzOutput(false); bzPhaseMs = now; }
     return;
